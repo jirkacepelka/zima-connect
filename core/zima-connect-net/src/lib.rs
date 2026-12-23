@@ -196,8 +196,13 @@ pub struct Contact {
     pub mine: bool,
     /// Paired directly (not through a household).
     pub direct: bool,
-    /// What this device is allowed to send to them.
+    /// What this device is allowed to send to them. A directly paired device has the last word:
+    /// here everything is listed and it refuses what its user did not turn on.
     pub caps: Vec<Cap>,
+    /// Directly paired: what that device may do here (see [`Node::set_peer_caps`]).
+    pub granted: Option<Vec<Cap>>,
+    /// Paired before permissions existed: everything is allowed until the user decides.
+    pub legacy: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -859,6 +864,8 @@ impl Node {
     pub fn contacts(&self) -> Vec<Contact> {
         let me = self.id().to_string();
         let mut out: Vec<Contact> = Vec::new();
+        let peers = self.inner.store.lock().unwrap().peers();
+        let granted = |p: &Peer| p.caps.clone().unwrap_or_else(|| Cap::ALL.to_vec());
         if let Some(m) = self.inner.membership.lock().unwrap().as_ref() {
             let s = &m.snapshot;
             let my_user = s.device(&me).map(|d| d.user_id.clone());
@@ -870,7 +877,10 @@ impl Node {
                         .collect(),
                     None => vec![],
                 };
+                let direct = peers.iter().find(|p| p.id == d.id);
                 out.push(Contact {
+                    granted: direct.map(granted),
+                    legacy: direct.is_some_and(|p| p.caps.is_none()),
                     id: d.id.clone(),
                     name: d.name.clone(),
                     platform: d.platform.clone(),
@@ -883,9 +893,11 @@ impl Node {
                 });
             }
         }
-        for p in self.inner.store.lock().unwrap().peers() {
+        for p in peers {
             if !out.iter().any(|c| c.id == p.id) {
                 out.push(Contact {
+                    granted: Some(granted(&p)),
+                    legacy: p.caps.is_none(),
                     id: p.id,
                     name: p.name,
                     platform: p.platform,
@@ -901,7 +913,8 @@ impl Node {
         out
     }
 
-    /// May this device send `cap` to `peer`? (Household policy; direct pairings are always allowed.)
+    /// May this device send `cap` to `peer`? (Household policy; a direct pairing is
+    /// checked by the other device.)
     fn can_send(&self, peer_id: &str, cap: Option<Cap>) -> Result<()> {
         if self.inner.store.lock().unwrap().contains(peer_id) {
             return Ok(());
@@ -925,19 +938,28 @@ impl Node {
 
     /// Decide whether `remote` may use `cap` on this device.
     async fn authorize(&self, remote: &str, cap: Option<Cap>) -> std::result::Result<Who, String> {
-        if let Some(p) = self.inner.store.lock().unwrap().get(remote) {
-            return Ok(Who {
-                id: p.id,
-                name: p.name,
-            });
-        }
+        let direct = self.inner.store.lock().unwrap().get(remote);
+        let refusal = match direct {
+            Some(p) if cap.is_none_or(|c| p.may(c)) => {
+                return Ok(Who {
+                    id: p.id,
+                    name: p.name,
+                })
+            }
+            // The household may still allow it.
+            Some(_) => format!(
+                "{} does not allow this. It can be turned on there, on the page of this device",
+                self.device_name()
+            ),
+            None => "not paired".to_string(),
+        };
         for attempt in 0..2 {
             let r = self.check_household(remote, cap);
             if let Some(Ok(w)) = r {
                 return Ok(w);
             }
             if attempt == 1 || !self.is_joined() {
-                return r.unwrap_or_else(|| Err("not paired".into()));
+                return r.unwrap_or(Err(refusal));
             }
             // Unknown or denied: our copy may be stale (new device / policy change).
             let _ = self.sync().await;
@@ -976,6 +998,11 @@ impl Node {
     /// Direct pairs only.
     pub fn peers(&self) -> Vec<Peer> {
         self.inner.store.lock().unwrap().peers()
+    }
+
+    /// Choose what a directly paired device may do on this one.
+    pub fn set_peer_caps(&self, id: &str, caps: Vec<Cap>) -> Result<()> {
+        self.inner.store.lock().unwrap().set_caps(id, caps)
     }
 
     /// Forget a direct pairing.
@@ -1041,6 +1068,7 @@ impl Node {
                     id: id.to_string(),
                     name,
                     platform,
+                    caps: None,
                 };
                 self.inner.store.lock().unwrap().add(peer.clone())?;
                 let _ = self.inner.events.send(Event::Paired { peer: peer.clone() });
@@ -1836,6 +1864,7 @@ impl Node {
                         id: remote.clone(),
                         name: name.clone(),
                         platform: platform.clone(),
+                        caps: None,
                     };
                     let saved = self.inner.store.lock().unwrap().add(peer.clone());
                     match saved {

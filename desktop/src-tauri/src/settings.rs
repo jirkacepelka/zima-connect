@@ -15,6 +15,7 @@ pub struct Settings {
     #[serde(default = "yes")]
     pub autostart: bool,
     /// Other devices may control this computer (touchpad, keys, media) when the policy allows.
+    /// Off for a new installation; a file without this line is from a version where it was on.
     #[serde(default = "yes")]
     pub allow_remote: bool,
     /// Show this computer to LocalSend users nearby and accept files they send (after asking).
@@ -56,7 +57,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { background: true, autostart: true, allow_remote: true, localsend: true, quickshare: true, share_files: false, clipboard_in: true, links_in: true, ring_in: true, notifications_in: true, phone_calls: true, sms: true, show_shelf: true, show_send: true, show_activity: true }
+        Self { background: true, autostart: true, allow_remote: false, localsend: true, quickshare: true, share_files: false, clipboard_in: true, links_in: true, ring_in: true, notifications_in: true, phone_calls: true, sms: true, show_shelf: true, show_send: true, show_activity: true }
     }
 }
 
@@ -99,6 +100,16 @@ mod tests {
         let (s, problem) = load(&d);
         assert!(s.share_files && !s.ring_in);
         assert_eq!(problem, None);
+    }
+
+    #[test]
+    fn remote_control_is_off_at_first_but_stays_on_for_those_who_have_it() {
+        let d = dir("remote");
+        assert!(!load(&d).0.allow_remote);
+        std::fs::write(path(&d), "{\"allow_remote\": true}").unwrap();
+        assert!(load(&d).0.allow_remote);
+        std::fs::write(path(&d), "{\"background\": true}").unwrap();
+        assert!(load(&d).0.allow_remote);
     }
 
     #[test]

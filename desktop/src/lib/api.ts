@@ -27,6 +27,10 @@ export type Contact = {
   mine: boolean;
   direct: boolean;
   caps: Cap[];
+  /** Directly paired: what that device may do on this computer. */
+  granted: Cap[] | null;
+  /** Paired before permissions existed: everything is allowed until you decide. */
+  legacy: boolean;
   online: boolean;
   rtt_ms: number | null;
   battery: [number, boolean] | null;
@@ -110,6 +114,7 @@ export const api = {
   admin: (op: AdminOp) => invoke<string | null>('household_admin', { op }),
   pairingCode: () => invoke<string>('create_pairing_code'),
   pair: (code: string) => invoke<string>('pair_device', { code }),
+  setPeerCaps: (id: string, caps: Cap[]) => invoke<void>('set_peer_caps', { id, caps }),
   unpair: (id: string) => invoke<void>('unpair_device', { id }),
   sendClipboard: (peerId: string) => invoke<Delivery>('send_clipboard', { peerId }),
   sendFile: (peerId: string) => invoke<Delivery | null>('send_file', { peerId }),
@@ -156,6 +161,9 @@ export const api = {
 };
 
 export const errText = (e: unknown) => String(e).replace(/^Error:\s*/, '');
+
+/** What a new direct pairing may do. Same as the Rust side. */
+export const DIRECT_DEFAULT: Cap[] = ['files', 'clipboard', 'ring'];
 
 /** Same rule as the Rust side. */
 export function allowed(h: Household['snapshot'], from: string, to: string, cap: Cap): boolean {

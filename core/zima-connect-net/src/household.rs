@@ -48,6 +48,9 @@ impl Cap {
         Cap::Storage,
     ];
 
+    /// What a new direct pairing may do. Everything else is turned on per device.
+    pub const DIRECT_DEFAULT: [Cap; 3] = [Cap::Files, Cap::Clipboard, Cap::Ring];
+
     /// Between two *different* people only these are allowed unless a rule says otherwise.
     pub fn default_cross_user(self) -> bool {
         // Things a person does on purpose: send a file or clipboard, find a device.

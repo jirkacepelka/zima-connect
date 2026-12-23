@@ -6,8 +6,8 @@
   import FilesView from '$lib/FilesView.svelte';
   import Dialog from '$lib/Dialog.svelte';
   import { dial } from '$lib/phone.svelte';
-  import { on } from '$lib/prefs.svelte';
-  import { api, errText, type Cap, type Contact } from '$lib/api';
+  import { on, prefs } from '$lib/prefs.svelte';
+  import { DIRECT_DEFAULT, api, errText, type Cap, type Contact } from '$lib/api';
   import { PLATFORM, hueFor, kindOf, ownerName, size } from '$lib/devices';
 
   let {
@@ -53,6 +53,33 @@
     } catch (e) {
       say(errText(e), true);
     }
+  }
+
+  // Directly paired: what that device may do on this computer. In a household the rules decide.
+  const PERMS: { id: Cap; label: string; hint: string }[] = [
+    { id: 'files', label: 'Send files', hint: 'Saved in Downloads' },
+    { id: 'clipboard', label: 'Send text and links', hint: 'You decide what to do with them' },
+    { id: 'ring', label: 'Find this computer', hint: 'Make it ring' },
+    { id: 'remote', label: 'Control this computer', hint: 'Mouse, keyboard and media keys' },
+    { id: 'storage', label: 'Browse files', hint: 'Look at and copy the folders you share' },
+    { id: 'notifications', label: 'Show its notifications', hint: 'They appear on this computer' },
+    { id: 'sms', label: 'Announce its text messages', hint: 'To read them, allow this computer on the phone too' },
+    { id: 'calls', label: 'Announce its phone calls', hint: 'To dial, allow this computer on the phone too' },
+    { id: 'status', label: 'Tell its battery level', hint: 'Shown next to its name' }
+  ];
+  const permHint = (p: { id: Cap; hint: string }) =>
+    c.granted?.includes(p.id) && p.id === 'remote' && !on('allow_remote')
+      ? 'Also turn on “Allow remote control” in Settings'
+      : c.granted?.includes(p.id) && p.id === 'storage' && prefs.v && !prefs.v.share_files
+        ? 'Also turn on “Share files with my other devices” in Settings'
+        : p.hint;
+  async function permit(caps: Cap[]) {
+    try {
+      await api.setPeerCaps(c.id, caps);
+    } catch (e) {
+      say(errText(e), true);
+    }
+    refresh();
   }
 
   const hue = $derived(hueFor(c));
@@ -267,6 +294,26 @@
   </div>
   {#if remoteOpen && can('remote')}<RemotePad peerId={c.id} name={c.name} {say} />{/if}
 </section>
+
+{#if c.granted}
+  {@const granted = c.granted}
+  <section class="tools perms" aria-labelledby="h-perms">
+    <h2 id="h-perms" class="sect">What {c.name} may do on this computer</h2>
+    {#if c.legacy}
+      <div class="row slim">
+        <Icon name="alert" size={18} />
+        <div class="grow"><div class="name">Everything is allowed</div><div class="sub">You paired it before permissions could be chosen. Turn off what you do not need.</div></div>
+        <button class="btn btn-secondary" onclick={() => permit(DIRECT_DEFAULT)}>Only files, text and ringing</button>
+      </div>
+    {/if}
+    {#each PERMS as p (p.id)}
+      <div class="row slim">
+        <div class="grow"><div class="name">{p.label}</div><div class="sub">{permHint(p)}</div></div>
+        <label class="switch"><input type="checkbox" role="switch" aria-label={p.label} checked={granted.includes(p.id)} onchange={(e) => permit(e.currentTarget.checked ? [...granted, p.id] : granted.filter((x) => x !== p.id))} /><i></i></label>
+      </div>
+    {/each}
+  </section>
+{/if}
 </div>
 
 {#if filesOpen}
@@ -281,8 +328,8 @@
   .layout {
     display: grid;
     grid-template-columns: 300px minmax(0, 1fr);
-    grid-template-areas: 'top top' 'hero send' 'tools tools';
-    grid-template-rows: auto auto auto;
+    grid-template-areas: 'top top' 'hero send' 'tools tools' 'perms perms';
+    grid-template-rows: auto auto auto auto;
     column-gap: 24px;
     align-items: start;
   }
@@ -345,10 +392,13 @@
     background: var(--surface);
     border: 1px solid var(--border);
   }
+  .perms {
+    grid-area: perms;
+  }
   @media (max-width: 1000px) {
     .layout {
       grid-template-columns: 1fr;
-      grid-template-areas: 'top' 'hero' 'send' 'tools';
+      grid-template-areas: 'top' 'hero' 'send' 'tools' 'perms';
     }
   }
   .line {

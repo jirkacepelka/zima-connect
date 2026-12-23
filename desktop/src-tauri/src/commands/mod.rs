@@ -8,7 +8,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 
 use tauri_plugin_autostart::ManagerExt;
-use zima_connect_net::{AdminOp, PhoneOp, SmsOp, Contact, Delivery, HouseholdInfo, RemoteInput, ShelfItem, Snapshot};
+use zima_connect_net::{AdminOp, Cap, PhoneOp, SmsOp, Contact, Delivery, HouseholdInfo, RemoteInput, ShelfItem, Snapshot};
 
 use crate::settings::{self, Settings};
 
@@ -532,6 +532,12 @@ pub async fn pair_device(code: String, state: State<'_, SharedState>) -> Result<
         Ok(p) => Ok(p.name),
         Err(e) => Err(format!("{e:#}")),
     }
+}
+
+/// Choose what a directly paired device may do on this computer.
+#[tauri::command]
+pub fn set_peer_caps(id: String, caps: Vec<Cap>, state: State<'_, SharedState>) -> Result<(), String> {
+    state.node.set_peer_caps(&id, caps).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]

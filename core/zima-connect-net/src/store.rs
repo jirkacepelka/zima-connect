@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::household::Cap;
 use crate::safefile;
 
 /// A paired device.
@@ -11,6 +12,16 @@ pub struct Peer {
     pub id: String,
     pub name: String,
     pub platform: String,
+    /// What this peer may do here. `None`: paired before permissions existed, everything is
+    /// allowed until the user decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<Vec<Cap>>,
+}
+
+impl Peer {
+    pub fn may(&self, cap: Cap) -> bool {
+        self.caps.as_ref().is_none_or(|c| c.contains(&cap))
+    }
 }
 
 pub struct Store {
@@ -47,10 +58,21 @@ impl Store {
     pub fn get(&self, id: &str) -> Option<Peer> {
         self.peers.iter().find(|p| p.id == id).cloned()
     }
-    pub fn add(&mut self, peer: Peer) -> Result<()> {
+    /// A new pairing gets the careful default; pairing again keeps what the user chose.
+    pub fn add(&mut self, mut peer: Peer) -> Result<()> {
+        let chosen = self.get(&peer.id).and_then(|p| p.caps);
+        peer.caps = Some(chosen.unwrap_or_else(|| Cap::DIRECT_DEFAULT.to_vec()));
         let mut peers = self.peers.clone();
         peers.retain(|p| p.id != peer.id);
         peers.push(peer);
+        self.replace(peers)
+    }
+    pub fn set_caps(&mut self, id: &str, caps: Vec<Cap>) -> Result<()> {
+        let mut peers = self.peers.clone();
+        let Some(p) = peers.iter_mut().find(|p| p.id == id) else {
+            bail!("unknown device")
+        };
+        p.caps = Some(caps);
         self.replace(peers)
     }
     pub fn remove(&mut self, id: &str) -> Result<()> {

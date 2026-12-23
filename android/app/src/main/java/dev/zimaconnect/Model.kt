@@ -24,6 +24,10 @@ data class Contact(
     val mine: Boolean,
     val direct: Boolean,
     val caps: Set<String>,
+    /** Directly paired: what that device may do on this phone. */
+    val granted: Set<String>? = null,
+    /** Paired before permissions existed: everything is allowed until the user decides. */
+    val legacy: Boolean = false,
     val online: Boolean = false,
     val rttMs: Long? = null,
     /** Battery (percent, charging) as last reported by that device. */
@@ -56,6 +60,23 @@ data class Activity(val ts: Long, val kind: String, val title: String, val detai
 
 /** What a send did: handed over directly, or kept on the server for an offline device. */
 enum class Delivery { Delivered, Queued }
+
+/** What a new direct pairing may do. Same as the Rust side. */
+val DIRECT_DEFAULT = setOf("files", "clipboard", "ring")
+
+/** What can be allowed to a directly paired device, in the words of this phone. */
+val PEER_CAPS = listOf(
+    "files" to "Send files here",
+    "clipboard" to "Send text and links here",
+    "ring" to "Make this phone ring",
+    "sms" to "Read and send text messages",
+    "calls" to "Use the phone line",
+    "screen" to "See and control the screen",
+    "storage" to "Browse shared files",
+    "remote" to "Media keys and volume",
+    "notifications" to "Show its notifications here",
+    "status" to "Tell its battery level",
+)
 
 val CAPS = listOf(
     "files" to "Files and photos",
@@ -137,6 +158,8 @@ fun parseContacts(v: Any?, previous: List<Contact>): List<Contact> {
             mine = o.getBoolean("mine"),
             direct = o.getBoolean("direct"),
             caps = caps,
+            granted = o.optJSONArray("granted")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() },
+            legacy = o.optBoolean("legacy"),
             online = old?.online ?: false,
             rttMs = old?.rttMs,
             battery = AppModel.batteries[id],
@@ -222,6 +245,12 @@ object AppModel {
         Api.call("rename_device", Api.args("device_name" to name))
         deviceName = name.trim()
         refresh()
+    }
+
+    /** Choose what a directly paired device may do on this phone. */
+    suspend fun setPeerCaps(peer: Contact, caps: Set<String>) {
+        Api.call("peer_caps", Api.args("id" to peer.id, "caps" to JSONArray(caps.toList())))
+        contacts = parseContacts(Api.call("contacts"), contacts)
     }
 
     suspend fun sendUrl(peer: Contact, url: String) {

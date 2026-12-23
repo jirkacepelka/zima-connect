@@ -37,6 +37,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -295,6 +296,7 @@ fun DevicePage(c: Contact, say: (String) -> Unit) {
                 }
             }
             RemoteControl(c, say)
+            c.granted?.let { Permissions(c, it, say) }
             if (c.direct) {
                 TextButton(onClick = {
                     scope.launch {
@@ -304,6 +306,33 @@ fun DevicePage(c: Contact, say: (String) -> Unit) {
                     }
                 }) { Text("Remove this device", color = MaterialTheme.colorScheme.error) }
             }
+        }
+    }
+}
+
+/** Directly paired: what that device may do on this phone. In a household the rules decide. */
+@Composable
+private fun Permissions(c: Contact, granted: Set<String>, say: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    fun permit(caps: Set<String>) {
+        scope.launch {
+            runCatching { AppModel.setPeerCaps(c, caps) }.onFailure { say(it.message ?: "Could not save that") }
+        }
+    }
+    Spacer(Modifier.height(28.dp))
+    Text("What ${c.name} may do on this phone", style = MaterialTheme.typography.titleMedium)
+    if (c.legacy) {
+        Text(
+            "Everything is allowed: you paired it before permissions could be chosen. Turn off what you do not need.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedButton(onClick = { permit(DIRECT_DEFAULT) }) { Text("Only files, text and ringing") }
+    }
+    PEER_CAPS.forEach { (cap, label) ->
+        Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, modifier = Modifier.weight(1f))
+            Switch(checked = cap in granted, onCheckedChange = { on -> permit(if (on) granted + cap else granted - cap) })
         }
     }
 }

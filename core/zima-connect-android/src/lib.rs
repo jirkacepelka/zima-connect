@@ -20,7 +20,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use zima_connect_net::localsend::{self, LocalSend, LsEvent};
 use zima_connect_net::{next_event as next_event_of, Next};
-use zima_connect_net::{AdminOp, Event, Node, NodeConfig, RemoteInput, SmsOp};
+use zima_connect_net::{AdminOp, Cap, Event, Node, NodeConfig, RemoteInput, SmsOp};
 
 static RT: OnceLock<Runtime> = OnceLock::new();
 static NODE: OnceLock<Node> = OnceLock::new();
@@ -90,6 +90,8 @@ struct Args {
     charging: bool,
     #[serde(default)]
     accept: bool,
+    #[serde(default)]
+    caps: Option<Vec<Cap>>,
 }
 
 /// Run one API call. Public so it can be tested on the desktop.
@@ -207,6 +209,12 @@ async fn dispatch(method: &str, args_json: &str) -> anyhow::Result<Value> {
         }
         "pairing_code" => json!(n.pairing_ticket().await?),
         "pair" => json!(n.pair(a.code.trim()).await?.name),
+        // What a directly paired device may do on this phone.
+        "peer_caps" => {
+            let caps = a.caps.ok_or_else(|| anyhow::anyhow!("missing caps"))?;
+            n.set_peer_caps(&a.id, caps)?;
+            Value::Null
+        }
         "unpair" => {
             n.unpair(&a.id)?;
             Value::Null

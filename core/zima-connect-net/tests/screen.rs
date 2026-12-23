@@ -1,5 +1,5 @@
 use std::time::Duration;
-use zima_connect_net::{Event, Node, NodeConfig, ScreenOp};
+use zima_connect_net::{Cap, Event, Node, NodeConfig, ScreenOp};
 
 fn cfg(dir: &std::path::Path, name: &str) -> NodeConfig {
     NodeConfig {
@@ -20,6 +20,10 @@ async fn screen_view_and_touch() {
     let phone = Node::start(cfg(&tmp, "phone")).await.unwrap();
     let ticket = pc.pairing_ticket().await.unwrap();
     phone.pair(&ticket).await.unwrap();
+    // Not part of a new pairing: turned on for this one device.
+    phone
+        .set_peer_caps(&pc.id().to_string(), vec![Cap::Screen])
+        .unwrap();
     let phone_id = phone.id().to_string();
     let mut ok = false;
     for _ in 0..20 {

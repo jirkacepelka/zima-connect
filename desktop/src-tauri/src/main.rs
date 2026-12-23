@@ -421,6 +421,7 @@ fn main() {
             commands::create_pairing_code,
             commands::pair_device,
             commands::unpair_device,
+            commands::set_peer_caps,
             commands::send_clipboard,
             commands::send_file,
             commands::ring_device,
