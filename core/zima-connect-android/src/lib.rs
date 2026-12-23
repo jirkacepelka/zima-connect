@@ -121,9 +121,10 @@ async fn dispatch(method: &str, args_json: &str) -> anyhow::Result<Value> {
         })
         .await?;
         let id = n.id().to_string();
+        let problems = n.problems();
         let _ = EVENTS.set(Mutex::new(n.subscribe()));
         let _ = NODE.set(n);
-        return Ok(json!({ "id": id }));
+        return Ok(json!({ "id": id, "problems": problems }));
     }
 
     let n = node()?;

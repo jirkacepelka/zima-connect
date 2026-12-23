@@ -520,6 +520,10 @@ async fn main() -> anyhow::Result<()> {
     })
     .await?;
 
+    for p in node.problems() {
+        println!("Warning: {p}");
+    }
+
     let admin_path = data_dir.join("admin.json");
     let admin_rec: Option<AdminRecord> = std::fs::read(&admin_path)
         .ok()

@@ -329,9 +329,9 @@ pub fn set_settings(new: Settings, app: AppHandle, state: State<'_, SharedState>
         let r = if new.autostart { launch.enable() } else { launch.disable() };
         r.map_err(|e| e.to_string())?;
     }
+    settings::save(&state.data_dir, &new).map_err(|e| format!("{e:#}"))?;
     state.localsend.set_visible(new.localsend);
     state.quickshare.set_visible(new.quickshare);
-    settings::save(&state.data_dir, &new);
     *state.settings.lock().unwrap() = new.clone();
     Ok(new)
 }

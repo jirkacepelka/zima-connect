@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use zima_connect_net::safefile;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -63,10 +64,49 @@ pub fn path(data_dir: &Path) -> PathBuf {
     data_dir.join("settings.json")
 }
 
-pub fn load(data_dir: &Path) -> Settings {
-    std::fs::read(path(data_dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// The saved settings. Damaged ones are kept aside, the defaults are used and the reason is returned.
+pub fn load(data_dir: &Path) -> (Settings, Option<String>) {
+    let p = path(data_dir);
+    match safefile::load_json(&p) {
+        Ok(s) => (s.unwrap_or_default(), None),
+        Err(e) => {
+            let kept = safefile::set_aside(&p).map(|k| format!("; it was kept as {}", k.display())).unwrap_or_default();
+            (Settings::default(), Some(format!("{e:#}{kept}")))
+        }
+    }
 }
 
-pub fn save(data_dir: &Path, s: &Settings) {
-    let _ = std::fs::write(path(data_dir), serde_json::to_vec_pretty(s).unwrap_or_default());
+pub fn save(data_dir: &Path, s: &Settings) -> anyhow::Result<()> {
+    safefile::save_json(&path(data_dir), s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("zc-settings-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn settings_survive_a_cut_file() {
+        let d = dir("cut");
+        save(&d, &Settings { share_files: true, ring_in: false, ..Default::default() }).unwrap();
+        std::fs::write(path(&d), "{ \"back").unwrap();
+        let (s, problem) = load(&d);
+        assert!(s.share_files && !s.ring_in);
+        assert_eq!(problem, None);
+    }
+
+    #[test]
+    fn lost_settings_are_reported_and_a_failed_save_is_an_error() {
+        let d = dir("lost");
+        std::fs::write(path(&d), "").unwrap();
+        assert!(load(&d).1.unwrap().contains("settings.json"));
+        std::fs::create_dir(d.join("settings.json.tmp")).unwrap();
+        assert!(save(&d, &Settings::default()).is_err());
+    }
 }

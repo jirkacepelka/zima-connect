@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::safefile;
+
 pub const MAX_FILE: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB per file
 pub const MAX_TOTAL: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB on the shelf
 const TTL_SECS: u64 = 14 * 24 * 60 * 60;
@@ -113,10 +115,7 @@ impl Shelf {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.extension().and_then(|x| x.to_str()) == Some("json") {
-                    if let Some(i) = std::fs::read(&p)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<ShelfItem>(&b).ok())
-                    {
+                    if let Some(i) = safefile::load_item::<ShelfItem>(&p) {
                         out.push(i);
                     }
                 }
@@ -139,9 +138,7 @@ impl Shelf {
         if !safe_id(id) {
             return None;
         }
-        std::fs::read(self.meta_path(id))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+        safefile::load_item::<ShelfItem>(&self.meta_path(id))
     }
 
     pub fn remove(&self, id: &str) {
@@ -186,7 +183,6 @@ impl Shelf {
     }
 
     pub fn commit(&self, item: &ShelfItem) -> Result<()> {
-        std::fs::write(self.meta_path(&item.id), serde_json::to_vec(item)?)?;
-        Ok(())
+        safefile::write(&self.meta_path(&item.id), &serde_json::to_vec(item)?)
     }
 }

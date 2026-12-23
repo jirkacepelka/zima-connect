@@ -17,6 +17,7 @@ pub mod localsend;
 mod mailbox;
 mod proto;
 pub mod quickshare;
+pub mod safefile;
 mod seal;
 mod shelf;
 mod store;
@@ -305,6 +306,8 @@ struct Inner {
     name: Mutex<String>,
     /// Own relay currently applied to the endpoint.
     relay_applied: Mutex<Option<crate::household::RelaySetting>>,
+    /// Damaged files found at the start (see [`Node::problems`]).
+    problems: Vec<String>,
 }
 
 /// A running Zima Connect peer.
@@ -361,11 +364,27 @@ impl Node {
             Some(_) => Some(shelf::Shelf::open(cfg.data_dir.join("shelf"))?),
             None => None,
         };
-        let membership = load_membership(&cfg.data_dir.join("household.json"));
+        // Lost pairings can be made again, so these two do not stop the start; the user is told.
+        let mut problems = Vec::new();
+        let path = cfg.data_dir.join("household.json");
+        let membership = match load_membership(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                problems.push(damaged(&path, &e)?);
+                None
+            }
+        };
+        let path = cfg.data_dir.join("peers.json");
+        let store = match Store::load(path.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                problems.push(damaged(&path, &e)?);
+                Store::empty(path)
+            }
+        };
 
         let name = cfg.device_name.clone();
         let (events, _) = broadcast::channel(64);
-        let store = Store::load(cfg.data_dir.join("peers.json"))?;
         let node = Node {
             inner: Arc::new(Inner {
                 endpoint,
@@ -381,6 +400,7 @@ impl Node {
                 rpc: Mutex::new(HashMap::new()),
                 next_call: std::sync::atomic::AtomicU64::new(1),
                 relay_applied: Mutex::new(None),
+                problems,
             }),
         };
         node.refresh_relay();
@@ -549,7 +569,7 @@ impl Node {
             signed,
             snapshot,
         };
-        save_membership(&self.inner.cfg.data_dir.join("household.json"), &m)?;
+        safefile::save_json(&self.inner.cfg.data_dir.join("household.json"), &m)?;
         let name = m.snapshot.household.clone();
         *self.inner.membership.lock().unwrap() = Some(m);
         let _ = self.inner.events.send(Event::Joined { household: name });
@@ -575,7 +595,9 @@ impl Node {
     /// Forget the household on this device only (does not tell the server).
     pub fn leave_household(&self) {
         *self.inner.membership.lock().unwrap() = None;
-        let _ = std::fs::remove_file(self.inner.cfg.data_dir.join("household.json"));
+        if let Err(e) = safefile::remove(&self.inner.cfg.data_dir.join("household.json")) {
+            tracing::error!("{e:#}");
+        }
         let _ = self
             .inner
             .events
@@ -632,7 +654,10 @@ impl Node {
         }
         m.signed = signed;
         m.snapshot = snapshot;
-        save_membership(&self.inner.cfg.data_dir.join("household.json"), m)?;
+        // New rules count at once even if the disk is full; after a restart they are fetched again.
+        if let Err(e) = safefile::save_json(&self.inner.cfg.data_dir.join("household.json"), m) {
+            tracing::error!("{e:#}");
+        }
         drop(g);
         self.refresh_relay();
         let _ = self
@@ -780,6 +805,11 @@ impl Node {
     }
 
     // -- contacts and authorisation ------------------------------------------
+
+    /// Saved data that turned out damaged at the start and could not be brought back.
+    pub fn problems(&self) -> Vec<String> {
+        self.inner.problems.clone()
+    }
 
     /// Everyone this device can talk to (household members + direct pairings).
     pub fn contacts(&self) -> Vec<Contact> {
@@ -1733,11 +1763,21 @@ impl Node {
                         name: name.clone(),
                         platform: platform.clone(),
                     };
-                    self.inner.store.lock().unwrap().add(peer.clone())?;
-                    let _ = self.inner.events.send(Event::Paired { peer });
-                    Response::PairOk {
-                        name: self.device_name(),
-                        platform: self.inner.cfg.platform.clone(),
+                    let saved = self.inner.store.lock().unwrap().add(peer.clone());
+                    match saved {
+                        Ok(()) => {
+                            let _ = self.inner.events.send(Event::Paired { peer });
+                            Response::PairOk {
+                                name: self.device_name(),
+                                platform: self.inner.cfg.platform.clone(),
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("{e:#}");
+                            Response::Err {
+                                message: "the other device could not save the pairing".into(),
+                            }
+                        }
                     }
                 } else {
                     Response::Err {
@@ -1795,7 +1835,7 @@ impl Node {
                     let mut f = tokio::fs::File::create(&path).await?;
                     let mut limited = recv.take(size);
                     let n = tokio::io::copy(&mut limited, &mut f).await?;
-                    f.flush().await?;
+                    f.sync_all().await?;
                     if n != size {
                         let _ = tokio::fs::remove_file(&path).await;
                         return Ok(err("incomplete file".into()));
@@ -1867,7 +1907,7 @@ impl Node {
                 let mut f = tokio::fs::File::create(&path).await?;
                 let mut limited = recv.take(*size);
                 let n = tokio::io::copy(&mut limited, &mut f).await?;
-                f.flush().await?;
+                f.sync_all().await?;
                 if n != *size {
                     let _ = tokio::fs::remove_file(&path).await;
                     return Ok(err("incomplete file".into()));
@@ -2275,15 +2315,21 @@ fn decode_code<T: serde::de::DeserializeOwned>(s: &str, prefix: &str, what: &str
     serde_json::from_slice(&raw).map_err(|_| anyhow!("{what} is corrupted"))
 }
 
-fn load_membership(path: &Path) -> Option<Membership> {
-    let mut m: Membership = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    m.snapshot = m.signed.open(&m.hub.id).ok()?; // re-verify on every start
-    Some(m)
+fn load_membership(path: &Path) -> Result<Option<Membership>> {
+    safefile::load_checked(path, |b| {
+        let mut m: Membership = serde_json::from_slice(b)?;
+        m.snapshot = m.signed.open(&m.hub.id)?; // re-verify on every start
+        Ok(m)
+    })
 }
 
-fn save_membership(path: &Path, m: &Membership) -> Result<()> {
-    std::fs::write(path, serde_json::to_vec_pretty(m)?)?;
-    Ok(())
+/// Keep a damaged file for later and describe the loss. An error when it cannot be moved away:
+/// the next save would destroy it.
+fn damaged(path: &Path, why: &anyhow::Error) -> Result<String> {
+    let kept = safefile::set_aside(path)?;
+    let m = format!("{why:#}. It was kept as {}", kept.display());
+    tracing::error!("{m}");
+    Ok(m)
 }
 
 fn load_or_create_key(path: &Path) -> Result<SecretKey> {

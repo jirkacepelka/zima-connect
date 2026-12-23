@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::safefile;
+
 /// What kind of item it is. The server sees this (for policy and quotas), not the content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,10 +113,7 @@ impl Mailbox {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.extension().and_then(|x| x.to_str()) == Some("json") {
-                    if let Some(entry) = std::fs::read(&p)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<Entry>(&b).ok())
-                    {
+                    if let Some(entry) = safefile::load_item::<Entry>(&p) {
                         out.push(entry);
                     }
                 }
@@ -160,10 +159,7 @@ impl Mailbox {
         if !safe_id(id) {
             return None;
         }
-        std::fs::read(self.meta_path(id))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Entry>(&b).ok())
-            .filter(|e| e.to == to)
+        safefile::load_item::<Entry>(&self.meta_path(id)).filter(|e| e.to == to)
     }
 
     /// Reserve a slot for a new item. For files the caller then writes `data_path(id)`.
@@ -195,7 +191,41 @@ impl Mailbox {
 
     /// Persist metadata (after file bytes, if any, are safely written).
     pub fn commit(&self, entry: &Entry) -> Result<()> {
-        std::fs::write(self.meta_path(&entry.id), serde_json::to_vec(entry)?)?;
-        Ok(())
+        safefile::write(&self.meta_path(&entry.id), &serde_json::to_vec(entry)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_item_is_kept_aside_and_the_rest_still_works() {
+        let dir = std::env::temp_dir().join(format!("zc-mailbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Mailbox::open(dir.clone()).unwrap();
+        let item = Item {
+            kind: Kind::Clipboard,
+            meta: "x".into(),
+            sig: iroh::SecretKey::generate().sign(b"x"),
+            size: 0,
+        };
+        let good = m.reserve("me", "you", "You", item).unwrap();
+        m.commit(&good).unwrap();
+        std::fs::write(m.meta_path("bad1"), "{\"id\":").unwrap();
+        assert_eq!(m.for_device("me").len(), 1);
+        assert!(!m.meta_path("bad1").exists());
+        let kept = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("bad1.json.damaged")
+        });
+        assert!(kept);
+        // A full disk: the item is refused, the queue keeps working.
+        let mut next = good.clone();
+        next.id = "next".into();
+        std::fs::create_dir(dir.join("next.json.tmp")).unwrap();
+        assert!(m.commit(&next).is_err());
+        assert_eq!(m.for_device("me").len(), 1);
     }
 }

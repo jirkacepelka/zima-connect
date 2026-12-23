@@ -70,16 +70,19 @@ fn main() {
                 internet: true,
                 hub: None,
             };
-            let prefs = settings::load(&cfg.data_dir);
             let first_run = !settings::path(&cfg.data_dir).exists();
+            let (prefs, settings_problem) = settings::load(&cfg.data_dir);
             let data_dir_copy = cfg.data_dir.clone();
             let download_dir_copy = cfg.download_dir.clone();
             // Previews of shelf files are served from the cache folder through the asset protocol.
             let _ = app.asset_protocol_scope().allow_directory(cfg.data_dir.join("shelf-cache"), true);
             let node = tauri::async_runtime::block_on(Node::start(cfg))
                 .map_err(|e| format!("could not start P2P node: {e:#}"))?;
+            if settings_problem.is_some() {
+                let _ = settings::save(&data_dir_copy, &prefs);
+            }
             if first_run {
-                settings::save(&data_dir_copy, &prefs);
+                let _ = settings::save(&data_dir_copy, &prefs);
                 if prefs.autostart {
                     let _ = app.autolaunch().enable();
                 }
@@ -113,6 +116,10 @@ fn main() {
             .map_err(|e| format!("could not start Quick Share: {e:#}"))?;
             qs.set_visible(prefs.quickshare);
             let state = Arc::new(AppState::new(node.clone(), ls.clone(), qs.clone(), data_dir_copy, prefs));
+            for p in node.problems().into_iter().chain(settings_problem) {
+                state.log("problem", "Some saved data was damaged", p.clone(), false, None);
+                let _ = app.notification().builder().title("Zima Connect: some saved data was damaged").body(p).show();
+            }
             {
                 let handle = app.handle().clone();
                 let state = state.clone();

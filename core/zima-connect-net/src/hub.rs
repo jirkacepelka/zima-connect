@@ -5,13 +5,14 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 
 use crate::household::{
     pick_hue, AdminOp, Device, RelaySetting, Role, Rule, SignedSnapshot, Snapshot, User,
 };
+use crate::safefile;
 
 const INVITE_TTL_SECS: u64 = 24 * 60 * 60;
 
@@ -91,9 +92,10 @@ fn rand_hex(n: usize) -> String {
 
 impl HubCore {
     pub fn load(path: PathBuf, key: SecretKey, household: &str) -> Result<Self> {
-        let mut data: HubData = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+        // Never start with an empty household because the file is damaged: every device would be
+        // told that it does not belong here and would forget the household.
+        let mut data: HubData = safefile::load_json(&path)
+            .context("the household cannot be loaded; restore the file from a backup")?
             .unwrap_or_default();
         if data.household.is_empty() {
             data.household = household.to_string();
@@ -125,14 +127,18 @@ impl HubCore {
         }
         if changed {
             d.version += 1;
-            self.save(&d)?;
+            self.save(&mut d)?;
         }
         Ok(())
     }
 
-    fn save(&self, d: &HubData) -> Result<()> {
-        std::fs::write(&self.path, serde_json::to_vec_pretty(d)?)?;
-        Ok(())
+    /// Save the change, or take it back: only what is on the disk counts.
+    fn save(&self, d: &mut HubData) -> Result<()> {
+        safefile::save_json(&self.path, d).inspect_err(|_| {
+            if let Ok(Some(old)) = safefile::load_json(&self.path) {
+                *d = old;
+            }
+        })
     }
 
     /// Drop expired invites.
@@ -140,7 +146,7 @@ impl HubCore {
         let mut d = self.data.lock().unwrap();
         let t = now();
         d.invites.retain(|_, i| i.expires > t);
-        self.save(&d)
+        self.save(&mut d)
     }
 
     fn snapshot_of(&self, d: &HubData) -> Snapshot {
@@ -303,7 +309,7 @@ impl HubCore {
             platform: platform.to_string(),
         });
         d.version += 1;
-        self.save(&d)?;
+        self.save(&mut d)?;
         SignedSnapshot::sign(&self.snapshot_of(&d), &self.key)
     }
 
@@ -350,7 +356,7 @@ impl HubCore {
         if let Some(u) = d.users.iter_mut().find(|u| u.id == user_id) {
             u.hue = Some(hue);
             d.version += 1;
-            self.save(&d)?;
+            self.save(&mut d)?;
         }
         Ok(())
     }
@@ -368,7 +374,7 @@ impl HubCore {
         if x.name != n {
             x.name = n;
             d.version += 1;
-            self.save(&d)?;
+            self.save(&mut d)?;
         }
         Ok(())
     }
@@ -380,7 +386,7 @@ impl HubCore {
         d.devices.retain(|x| x.id != device_id);
         if d.devices.len() != before {
             d.version += 1;
-            self.save(&d)?;
+            self.save(&mut d)?;
         }
         Ok(())
     }
@@ -412,7 +418,7 @@ impl HubCore {
                         expires: now() + INVITE_TTL_SECS,
                     },
                 );
-                self.save(&d)?; // invites don't change the signed snapshot
+                self.save(&mut d)?; // invites don't change the signed snapshot
                 return Ok(Outcome::Invite(secret));
             }
             AdminOp::SetRule {
@@ -494,7 +500,7 @@ impl HubCore {
                     hue,
                 });
                 d.version += 1;
-                self.save(&d)?;
+                self.save(&mut d)?;
                 return Ok(Outcome::Created(id));
             }
             AdminOp::SetRole { id, owner } => {
@@ -506,7 +512,7 @@ impl HubCore {
             }
             AdminOp::RevokeInvite { secret } => {
                 d.invites.remove(secret);
-                self.save(&d)?;
+                self.save(&mut d)?;
                 return Ok(Outcome::Changed);
             }
             AdminOp::RenameUser { id, name } => {
@@ -547,7 +553,7 @@ impl HubCore {
             }
         };
         d.version += 1;
-        self.save(&d)?;
+        self.save(&mut d)?;
         Ok(outcome)
     }
 

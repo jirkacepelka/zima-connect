@@ -182,6 +182,9 @@ object AppModel {
                 ),
             ) as JSONObject
             myId = r.getString("id")
+            r.optJSONArray("problems")?.let { p ->
+                for (i in 0 until p.length()) log("problem", "Some saved data was damaged", p.getString(i), ok = false)
+            }
             ready.complete(true)
         } catch (e: Throwable) {
             startError = e.message ?: e.toString()
