@@ -261,6 +261,23 @@ impl std::fmt::Display for Unreachable {
 
 impl std::error::Error for Unreachable {}
 
+/// A queued item that can never be delivered (bad signature, not allowed, damaged). Every other
+/// failure may pass, so the server has to keep the item.
+#[derive(Debug)]
+struct Unusable(String);
+
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Unusable {}
+
+fn unusable(m: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(Unusable(m.to_string()))
+}
+
 /// What follows a request on the stream.
 enum Body {
     /// Raw file bytes (direct, already end-to-end encrypted by QUIC).
@@ -271,6 +288,28 @@ enum Body {
         size: u64,
         sealer: Box<seal::Sealer>,
     },
+}
+
+/// Items kept on the server after a failure are not downloaded again on every sync: a file of 1 GB
+/// for a full disk would otherwise keep the network busy all day. 1, 2, 4 … 60 minutes apart.
+#[derive(Default)]
+struct Backoff(HashMap<String, (u32, Instant)>);
+
+impl Backoff {
+    fn pause(fails: u32) -> Duration {
+        Duration::from_secs(60 * (1u64 << fails.saturating_sub(1).min(6)).min(60))
+    }
+
+    fn due(&self, id: &str) -> bool {
+        self.0
+            .get(id)
+            .is_none_or(|(fails, last)| last.elapsed() >= Self::pause(*fails))
+    }
+
+    fn failed(&mut self, id: &str) {
+        let e = self.0.entry(id.to_string()).or_insert((0, Instant::now()));
+        *e = (e.0.saturating_add(1), Instant::now());
+    }
 }
 
 /// How a send ended.
@@ -306,6 +345,8 @@ struct Inner {
     name: Mutex<String>,
     /// Own relay currently applied to the endpoint.
     relay_applied: Mutex<Option<crate::household::RelaySetting>>,
+    /// Queued items that could not be taken over yet.
+    backoff: Mutex<Backoff>,
     /// Damaged files found at the start (see [`Node::problems`]).
     problems: Vec<String>,
 }
@@ -400,6 +441,7 @@ impl Node {
                 rpc: Mutex::new(HashMap::new()),
                 next_call: std::sync::atomic::AtomicU64::new(1),
                 relay_applied: Mutex::new(None),
+                backoff: Mutex::new(Backoff::default()),
                 problems,
             }),
         };
@@ -1456,6 +1498,11 @@ impl Node {
 
     /// Collect everything the server kept for this device while it was offline.
     pub async fn pull_inbox(&self) -> Result<usize> {
+        self.pull(false).await
+    }
+
+    /// `patient`: leave out items that failed a moment ago (see [`Backoff`]).
+    async fn pull(&self, patient: bool) -> Result<usize> {
         let hub = {
             let g = self.inner.membership.lock().unwrap();
             match g.as_ref() {
@@ -1468,11 +1515,23 @@ impl Node {
             Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         };
+        self.inner
+            .backoff
+            .lock()
+            .unwrap()
+            .0
+            .retain(|id, _| entries.iter().any(|e| &e.id == id));
         let mut n = 0;
         for e in entries {
+            if patient && !self.inner.backoff.lock().unwrap().due(&e.id) {
+                continue;
+            }
             match self.fetch_entry(&hub, &e).await {
                 Ok(()) => n += 1,
-                Err(err) => tracing::debug!("inbox item {} failed: {err:#}", e.id),
+                Err(err) => {
+                    tracing::warn!("inbox item {} failed: {err:#}", e.id);
+                    self.inner.backoff.lock().unwrap().failed(&e.id);
+                }
             }
         }
         Ok(n)
@@ -1496,10 +1555,16 @@ impl Node {
         };
         let result = self.open_entry(&entry, &mut recv).await;
         conn.close(0u32.into(), b"done");
-        // Delivered, or permanently unusable (bad signature, not allowed): the server can forget it.
-        let _ = self
-            .request(hub.clone(), Request::Ack { id: entry.id }, None)
-            .await;
+        // The server deletes its only copy on Ack: only after delivery, or when it can never work.
+        let done = match &result {
+            Ok(()) => true,
+            Err(e) => e.downcast_ref::<Unusable>().is_some(),
+        };
+        if done {
+            let _ = self
+                .request(hub.clone(), Request::Ack { id: entry.id }, None)
+                .await;
+        }
         result
     }
 
@@ -1509,53 +1574,59 @@ impl Node {
         entry: &mailbox::Entry,
         recv: &mut R,
     ) -> Result<()> {
-        let from: EndpointId = entry.from.parse().map_err(|_| anyhow!("bad sender id"))?;
+        let from: EndpointId = entry.from.parse().map_err(|_| unusable("bad sender id"))?;
         let meta = base64::engine::general_purpose::STANDARD
             .decode(&entry.item.meta)
-            .map_err(|_| anyhow!("corrupted item"))?;
+            .map_err(|_| unusable("corrupted item"))?;
         from.verify(&meta, &entry.item.sig)
-            .map_err(|_| anyhow!("item is not signed by its sender"))?;
+            .map_err(|_| unusable("item is not signed by its sender"))?;
         let cap = match entry.item.kind {
             Kind::Clipboard => Cap::Clipboard,
             Kind::Notify => Cap::Notifications,
             Kind::File => Cap::Files,
         };
         // Same rules as for live delivery, checked on this device.
-        let who = self
-            .authorize(&entry.from, Some(cap))
-            .await
-            .map_err(|m| anyhow!(m))?;
-        let payload: Payload =
-            serde_json::from_slice(&seal::open_bytes(self.inner.endpoint.secret_key(), &meta)?)?;
+        let who = match self.authorize(&entry.from, Some(cap)).await {
+            Ok(w) => w,
+            // Final only when our copy of the rules is certainly the current one.
+            Err(m) if matches!(self.sync().await, Ok(false)) => return Err(unusable(m)),
+            Err(m) => bail!(m),
+        };
+        let payload =
+            seal::open_bytes(self.inner.endpoint.secret_key(), &meta).map_err(unusable)?;
+        let payload: Payload = serde_json::from_slice(&payload).map_err(unusable)?;
         let ev = &self.inner.events;
         match payload {
             Payload::Clipboard { text } if entry.item.kind == Kind::Clipboard => {
-                let _ = ev.send(Event::Clipboard {
+                ev.send(Event::Clipboard {
                     from: who.id,
                     from_name: who.name,
                     text,
-                });
+                })
+                .map_err(|_| anyhow!("the app is not listening yet"))?;
             }
             Payload::Notify { app, title, body } if entry.item.kind == Kind::Notify => {
-                let _ = ev.send(Event::Notification {
+                ev.send(Event::Notification {
                     from: who.id,
                     from_name: who.name,
                     app,
                     title,
                     body,
-                });
+                })
+                .map_err(|_| anyhow!("the app is not listening yet"))?;
             }
             Payload::File { name, size, body } if entry.item.kind == Kind::File => {
                 let total = entry.item.size;
                 if total != seal::sealed_size(size) {
-                    bail!("corrupted item");
+                    return Err(unusable("corrupted item"));
                 }
                 let mut header = [0u8; seal::HEADER];
                 recv.read_exact(&mut header).await?;
                 if seal::header_hash(&header) != body {
-                    bail!("file does not belong to this item");
+                    return Err(unusable("file does not belong to this item"));
                 }
-                let mut opener = seal::Opener::new(self.inner.endpoint.secret_key(), &header)?;
+                let mut opener = seal::Opener::new(self.inner.endpoint.secret_key(), &header)
+                    .map_err(unusable)?;
                 let path = unique_path(&self.inner.cfg.download_dir, &name).await;
                 let mut f = tokio::fs::File::create(&path).await?;
                 let mut consumed = seal::HEADER as u64;
@@ -1566,16 +1637,16 @@ impl Node {
                         recv.read_exact(&mut len).await?;
                         let len = u32::from_be_bytes(len) as usize;
                         if len > seal::Opener::MAX_CT {
-                            bail!("corrupted item");
+                            return Err(unusable("corrupted item"));
                         }
                         let mut ct = vec![0u8; len];
                         recv.read_exact(&mut ct).await?;
                         consumed += 4 + len as u64;
                         if consumed > total {
-                            bail!("corrupted item");
+                            return Err(unusable("corrupted item"));
                         }
                         let last = consumed == total;
-                        let pt = opener.open(&ct, last)?;
+                        let pt = opener.open(&ct, last).map_err(unusable)?;
                         written += pt.len() as u64;
                         f.write_all(&pt).await?;
                         if last {
@@ -1583,9 +1654,10 @@ impl Node {
                         }
                     }
                     if written != size {
-                        bail!("incomplete file");
+                        return Err(unusable("incomplete file"));
                     }
-                    f.flush().await?;
+                    // On the disk for certain before the server deletes its copy.
+                    f.sync_all().await?;
                     Ok(())
                 }
                 .await;
@@ -1602,7 +1674,7 @@ impl Node {
                     size,
                 });
             }
-            _ => bail!("item kind does not match its content"),
+            _ => return Err(unusable("item kind does not match its content")),
         }
         Ok(())
     }
@@ -1706,7 +1778,7 @@ impl Node {
                     if let Err(e) = node.sync().await {
                         tracing::debug!("household sync failed: {e:#}");
                     }
-                    if let Err(e) = node.pull_inbox().await {
+                    if let Err(e) = node.pull(true).await {
                         tracing::debug!("inbox pull failed: {e:#}");
                     }
                 }
@@ -2407,5 +2479,21 @@ impl Node {
             .unwrap()
             .as_ref()
             .map(|m| m.snapshot.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_items_are_tried_less_and_less_often() {
+        let mins = |n| Backoff::pause(n).as_secs() / 60;
+        assert_eq!([mins(1), mins(2), mins(3)], [1, 2, 4]);
+        assert_eq!([mins(7), mins(500)], [60, 60]);
+        let mut b = Backoff::default();
+        assert!(b.due("x"));
+        b.failed("x");
+        assert!(!b.due("x") && b.due("y"));
     }
 }
