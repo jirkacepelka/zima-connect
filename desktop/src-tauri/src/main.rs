@@ -203,15 +203,13 @@ fn main() {
             // Other devices as folders in the file browser (this computer only).
             {
                 let fs: Arc<dyn zima_connect_net::webdav::Fs> = Arc::new(files::DavFs(state.clone()));
-                let port = tauri::async_runtime::block_on(async {
+                let at = tauri::async_runtime::block_on(async {
                     match zima_connect_net::webdav::serve(fs.clone(), 21980).await {
                         Ok(p) => Some(p),
                         Err(_) => zima_connect_net::webdav::serve(fs, 0).await.ok(),
                     }
                 });
-                if let Some(p) = port {
-                    *state.dav_port.lock().unwrap() = p;
-                }
+                *state.dav.lock().unwrap() = at;
             }
 
             // Tray: Zima Connect keeps running in the background.

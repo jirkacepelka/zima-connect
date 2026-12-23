@@ -187,10 +187,8 @@ pub async fn files_save(peer_id: String, path: String, app: AppHandle, state: St
 /// Open a device's files in this computer's own file browser (a WebDAV location on this computer).
 #[tauri::command]
 pub fn files_explorer(peer_id: String, state: State<'_, SharedState>) -> Result<(), String> {
-    let port = *state.dav_port.lock().unwrap();
-    if port == 0 {
-        return Err("The file browser link could not start".into());
-    }
+    let at = state.dav.lock().unwrap().clone().ok_or("The file browser link could not start")?;
+    let (port, secret) = (at.port, at.secret);
     let name = state
         .node
         .contacts()
@@ -201,12 +199,12 @@ pub fn files_explorer(peer_id: String, state: State<'_, SharedState>) -> Result<
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let unc = format!("\\\\127.0.0.1@{port}\\DavWWWRoot\\{name}");
+        let unc = format!("\\\\127.0.0.1@{port}\\DavWWWRoot\\{secret}\\{name}");
         std::process::Command::new("explorer.exe").raw_arg(format!("\"{unc}\"")).spawn().map_err(|e| e.to_string())?;
     }
     #[cfg(not(windows))]
     {
-        let url = format!("dav://127.0.0.1:{port}/{}", name.replace(' ', "%20"));
+        let url = format!("dav://127.0.0.1:{port}/{secret}/{}", name.replace(' ', "%20"));
         std::process::Command::new("xdg-open").arg(url).spawn().map_err(|e| e.to_string())?;
     }
     Ok(())

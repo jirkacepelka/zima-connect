@@ -6,6 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use zima_connect_net::localsend::LocalSend;
 use zima_connect_net::quickshare::QuickShare;
+use zima_connect_net::webdav::Location;
 use zima_connect_net::Node;
 
 use crate::offers::Offers;
@@ -29,8 +30,8 @@ pub struct AppState {
     pub node: Node,
     pub localsend: LocalSend,
     pub quickshare: QuickShare,
-    /// Port of the local WebDAV server that shows other devices in the file browser.
-    pub dav_port: Mutex<u16>,
+    /// Where the local WebDAV server shows other devices to the file browser.
+    pub dav: Mutex<Option<Location>>,
     pub activities: Mutex<Vec<Activity>>,
     next_id: Mutex<u64>,
     /// "Find my device": who is ringing this computer, since when.
@@ -49,7 +50,7 @@ impl AppState {
             node,
             localsend,
             quickshare,
-            dav_port: Mutex::new(0),
+            dav: Mutex::new(None),
             activities: Mutex::new(Vec::new()),
             next_id: Mutex::new(1),
             ringing: Mutex::new(None),

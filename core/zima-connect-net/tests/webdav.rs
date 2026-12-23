@@ -91,7 +91,7 @@ async fn serve_a_folder_by_hand() {
     std::fs::create_dir_all(dir.join("Photos")).unwrap();
     std::fs::write(dir.join("hello.txt"), "hello from another device\n").unwrap();
     std::fs::write(dir.join("Photos").join("big.bin"), vec![7u8; 3_000_000]).unwrap();
-    let port = serve(Arc::new(Folder(dir)), 21999).await.unwrap();
-    println!("SERVING on {port}");
+    let at = serve(Arc::new(Folder(dir)), 21999).await.unwrap();
+    println!("SERVING on {} {}", at.port, at.secret);
     tokio::time::sleep(Duration::from_secs(150)).await;
 }

@@ -1,8 +1,9 @@
 //! Your other devices as folders in the computer's own file browser.
 //!
 //! A small read-only WebDAV server that listens on this computer only (127.0.0.1). Windows
-//! Explorer can open it as a network location (`\\127.0.0.1@PORT\DavWWWRoot`), Linux file
-//! managers as `dav://127.0.0.1:PORT/`. The top level lists the devices, below them the folders
+//! Explorer can open it as a network location (`\\127.0.0.1@PORT\DavWWWRoot\SECRET`), Linux file
+//! managers as `dav://127.0.0.1:PORT/SECRET/`. The secret is new for every start, so other programs
+//! and users of the computer cannot read along. The top level lists the devices, below them the folders
 //! each device shares. What a device shows is decided by that device; this only passes it on.
 
 use std::convert::Infallible;
@@ -48,12 +49,25 @@ pub trait Fs: Send + Sync + 'static {
     ) -> BoxFuture<'static, Result<Vec<u8>>>;
 }
 
-/// Start listening on this computer. `port` 0 picks a free one; returns the port in use.
-pub async fn serve(fs: Arc<dyn Fs>, port: u16) -> Result<u16> {
+/// Where the server listens. Only who knows the secret gets in: every program and every user of
+/// this computer can reach the port.
+#[derive(Debug, Clone)]
+pub struct Location {
+    pub port: u16,
+    /// The first part of every path; new for every start.
+    pub secret: String,
+}
+
+/// Start listening on this computer. `port` 0 picks a free one.
+pub async fn serve(fs: Arc<dyn Fs>, port: u16) -> Result<Location> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         .await
         .context("webdav listen")?;
     let port = listener.local_addr()?.port();
+    let mut raw = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
+    let secret: String = raw.iter().map(|x| format!("{x:02x}")).collect();
+    let key: Arc<str> = secret.as_str().into();
     tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = listener.accept().await else {
@@ -61,10 +75,12 @@ pub async fn serve(fs: Arc<dyn Fs>, port: u16) -> Result<u16> {
                 continue;
             };
             let fs = fs.clone();
+            let key = key.clone();
             tokio::spawn(async move {
                 let svc = service_fn(move |req| {
                     let fs = fs.clone();
-                    async move { Ok::<_, Infallible>(route(fs, req).await) }
+                    let key = key.clone();
+                    async move { Ok::<_, Infallible>(route(fs, &key, req).await) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(sock), svc)
@@ -72,7 +88,7 @@ pub async fn serve(fs: Arc<dyn Fs>, port: u16) -> Result<u16> {
             });
         }
     });
-    Ok(port)
+    Ok(Location { port, secret })
 }
 
 fn full(status: StatusCode, b: impl Into<Bytes>) -> Response<Body> {
@@ -176,9 +192,39 @@ fn split(path: &str) -> Option<(String, String)> {
     }
 }
 
-async fn route(fs: Arc<dyn Fs>, req: Request<Incoming>) -> Response<Body> {
-    let path = req.uri().path().to_string();
+/// Is the request meant for this computer? A web page can make its own name lead to 127.0.0.1;
+/// the browser then sends that name here.
+fn local_host(req: &Request<Incoming>) -> bool {
+    let host = req.headers().get("Host").and_then(|v| v.to_str().ok());
+    let name = host.map(|h| h.split_once(':').map_or(h, |(name, _)| name));
+    name.is_some_and(|n| n == "127.0.0.1" || n.eq_ignore_ascii_case("localhost"))
+}
+
+/// `/secret/rest` → `/rest`; `None` when the secret is missing or wrong.
+fn inside<'a>(path: &'a str, secret: &str) -> Option<&'a str> {
+    let p = path.strip_prefix('/')?;
+    let (first, rest) = p.split_at(p.find('/').unwrap_or(p.len()));
+    // Takes the same time wherever the first difference is.
+    let diff = first
+        .bytes()
+        .zip(secret.bytes())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    (first.len() == secret.len() && diff == 0).then_some(if rest.is_empty() { "/" } else { rest })
+}
+
+async fn route(fs: Arc<dyn Fs>, secret: &str, req: Request<Incoming>) -> Response<Body> {
+    if !local_host(&req) {
+        return full(StatusCode::FORBIDDEN, "not for this address");
+    }
     let method = req.method().as_str().to_string();
+    let path = match inside(req.uri().path(), secret) {
+        Some(p) => p.to_string(),
+        // What the server can do is no secret; Windows asks the top first.
+        None if method == "OPTIONS" => "/".to_string(),
+        None if method == "PROPFIND" && req.uri().path() == "/" => return multistatus(&top("/")),
+        None => return full(StatusCode::NOT_FOUND, "not found"),
+    };
+    let prefix = format!("/{secret}");
     match method.as_str() {
         "OPTIONS" => Response::builder()
             .status(StatusCode::OK)
@@ -199,7 +245,7 @@ async fn route(fs: Arc<dyn Fs>, req: Request<Incoming>) -> Response<Body> {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("1")
                 .to_string();
-            propfind(fs, &path, depth != "0").await
+            propfind(fs, &prefix, &path, depth != "0").await
         }
         "GET" | "HEAD" => {
             let range = req
@@ -218,32 +264,43 @@ async fn route(fs: Arc<dyn Fs>, req: Request<Incoming>) -> Response<Body> {
     }
 }
 
-async fn propfind(fs: Arc<dyn Fs>, path: &str, children: bool) -> Response<Body> {
-    let mut out =
-        String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
-    let base = format!("/{}", decode(path).trim_matches('/'));
-    let slash = |s: &str| {
-        if s == "/" {
-            s.to_string()
-        } else {
-            format!("{s}/")
-        }
-    };
+/// The folder with all devices.
+fn top(href: &str) -> String {
+    response_xml(
+        href,
+        &Entry {
+            name: "Zima Connect".into(),
+            dir: true,
+            size: 0,
+            mtime: 0,
+        },
+    )
+}
+
+fn multistatus(responses: &str) -> Response<Body> {
+    let mut r = full(
+        StatusCode::MULTI_STATUS,
+        format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">{responses}</D:multistatus>"),
+    );
+    r.headers_mut().insert(
+        "Content-Type",
+        "application/xml; charset=utf-8".parse().unwrap(),
+    );
+    r
+}
+
+/// `prefix`: what stands before `path` in the addresses (the secret).
+async fn propfind(fs: Arc<dyn Fs>, prefix: &str, path: &str, children: bool) -> Response<Body> {
+    let mut out = String::new();
+    let base = format!("{prefix}/{}", decode(path).trim_matches('/'));
+    let slash = |s: &str| format!("{s}/");
     match split(path) {
         None => {
-            out.push_str(&response_xml(
-                "/",
-                &Entry {
-                    name: "Zima Connect".into(),
-                    dir: true,
-                    size: 0,
-                    mtime: 0,
-                },
-            ));
+            out.push_str(&top(&format!("{prefix}/")));
             if children {
                 for d in fs.devices().await {
                     out.push_str(&response_xml(
-                        &format!("/{d}/"),
+                        &format!("{prefix}/{d}/"),
                         &Entry {
                             name: d,
                             dir: true,
@@ -283,13 +340,7 @@ async fn propfind(fs: Arc<dyn Fs>, path: &str, children: bool) -> Response<Body>
             }
         }
     }
-    out.push_str("</D:multistatus>");
-    let mut r = full(StatusCode::MULTI_STATUS, out);
-    r.headers_mut().insert(
-        "Content-Type",
-        "application/xml; charset=utf-8".parse().unwrap(),
-    );
-    r
+    multistatus(&out)
 }
 
 async fn get(fs: Arc<dyn Fs>, path: &str, range: Option<String>, head: bool) -> Response<Body> {
@@ -472,26 +523,30 @@ mod tests {
 
     #[tokio::test]
     async fn explorer_style_requests() {
-        let port = serve(Arc::new(Mock), 0).await.unwrap();
+        let at = serve(Arc::new(Mock), 0).await.unwrap();
+        let (port, dir) = (at.port, format!("/{}", at.secret));
         let o = http(
             port,
-            "OPTIONS / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            "OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(o.contains("DAV: 1") || o.contains("dav: 1"), "{o}");
         let top = http(
             port,
-            "PROPFIND / HTTP/1.1\r\nHost: x\r\nDepth: 1\r\nConnection: close\r\n\r\n",
+            &format!("PROPFIND {dir}/ HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\nConnection: close\r\n\r\n"),
         )
         .await;
         assert!(top.starts_with("HTTP/1.1 207"), "{top}");
-        assert!(top.contains("<D:href>/My%20phone/</D:href>"), "{top}");
+        assert!(
+            top.contains(&format!("<D:href>{dir}/My%20phone/</D:href>")),
+            "{top}"
+        );
         let dev = http(
             port,
-            "PROPFIND /My%20phone/ HTTP/1.1\r\nHost: x\r\nDepth: 1\r\nConnection: close\r\n\r\n",
+            &format!("PROPFIND {dir}/My%20phone/ HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\nConnection: close\r\n\r\n"),
         )
         .await;
-        assert!(dev.contains("/My%20phone/DCIM/"), "{dev}");
+        assert!(dev.contains(&format!("{dir}/My%20phone/DCIM/")), "{dev}");
         assert!(dev.contains("a%20b%26c.txt"), "{dev}");
         assert!(
             dev.contains("<D:getcontentlength>11</D:getcontentlength>"),
@@ -499,11 +554,11 @@ mod tests {
         );
         let get = http(
             port,
-            "GET /My%20phone/a%20b%26c.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            &format!("GET {dir}/My%20phone/a%20b%26c.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
         )
         .await;
         assert!(get.ends_with("hello world"), "{get}");
-        let part = http(port, "GET /My%20phone/a%20b%26c.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=6-8\r\nConnection: close\r\n\r\n").await;
+        let part = http(port, &format!("GET {dir}/My%20phone/a%20b%26c.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=6-8\r\nConnection: close\r\n\r\n")).await;
         assert!(
             part.starts_with("HTTP/1.1 206")
                 && part.ends_with("wor")
@@ -512,11 +567,72 @@ mod tests {
         );
         let none = http(
             port,
-            "GET /My%20phone/nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            &format!("GET {dir}/My%20phone/nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
         )
         .await;
         assert!(none.starts_with("HTTP/1.1 404"), "{none}");
-        let put = http(port, "PUT /My%20phone/x HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        let put = http(port, &format!("PUT {dir}/My%20phone/x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
         assert!(put.starts_with("HTTP/1.1 405"), "{put}");
+    }
+
+    async fn status(port: u16, method: &str, path: &str, host: &str) -> String {
+        let r = http(
+            port,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nDepth: 1\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        r.split(' ').nth(1).unwrap_or("").to_string() + " " + &r
+    }
+
+    #[tokio::test]
+    async fn other_programs_cannot_look_inside() {
+        let at = serve(Arc::new(Mock), 0).await.unwrap();
+        let me = format!("127.0.0.1:{}", at.port);
+        for path in [
+            "/My%20phone/a%20b%26c.txt",
+            "/",
+            "/00000000000000000000000000000000/",
+            "//",
+        ] {
+            for method in ["GET", "PROPFIND", "HEAD"] {
+                let r = status(at.port, method, path, &me).await;
+                assert!(
+                    !r.contains("hello world") && !r.contains("phone"),
+                    "{method} {path}: {r}"
+                );
+            }
+        }
+        // The top answers Windows without telling anything.
+        let r = status(at.port, "PROPFIND", "/", &me).await;
+        assert!(r.starts_with("207") && !r.contains(&at.secret), "{r}");
+        // Every start has another secret.
+        assert_ne!(serve(Arc::new(Mock), 0).await.unwrap().secret, at.secret);
+    }
+
+    /// A web page can point its own name at 127.0.0.1; the browser then sends that name.
+    #[tokio::test]
+    async fn only_this_computers_own_name_is_answered() {
+        let at = serve(Arc::new(Mock), 0).await.unwrap();
+        let top = format!("/{}/", at.secret);
+        for good in ["127.0.0.1", "localhost", &format!("LOCALHOST:{}", at.port)] {
+            let r = status(at.port, "PROPFIND", &top, good).await;
+            assert!(
+                r.starts_with("207") && r.contains("My%20phone"),
+                "{good}: {r}"
+            );
+        }
+        for bad in [
+            "evil.example",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example:80",
+            "",
+        ] {
+            for method in ["OPTIONS", "PROPFIND", "GET"] {
+                let r = status(at.port, method, &top, bad).await;
+                assert!(r.starts_with("403"), "{method} {bad}: {r}");
+            }
+        }
     }
 }
