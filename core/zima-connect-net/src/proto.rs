@@ -118,6 +118,58 @@ pub enum RemoteInput {
 
 const MAX_MSG: u32 = 4 * 1024 * 1024;
 
+/// How far this version's protocol got. 1 = everything up to 0.5.5, which does not say so.
+///
+/// To stay compatible: a new request, answer or operation gets a name in [`FEATURES`] and is sent
+/// only to a device that announced it. A new optional field needs nothing, older versions skip it.
+const LEVEL: u32 = 2;
+
+/// What this version can do on top of level 1.
+const FEATURES: &[&str] = &[
+    // An unknown request is answered with an error instead of a closed connection.
+    "unknown_reply",
+];
+
+/// What another device said about its version, see [`crate::Node::about`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    pub level: u32,
+    #[serde(default)]
+    pub can: Vec<String>,
+}
+
+impl About {
+    fn this_version() -> Self {
+        Self {
+            level: LEVEL,
+            can: FEATURES.iter().map(|f| f.to_string()).collect(),
+        }
+    }
+
+    pub fn can(&self, feature: &str) -> bool {
+        self.can.iter().any(|c| c == feature)
+    }
+
+    /// The introduction in a message; `None` from older versions, and when it makes no sense.
+    pub(crate) fn of(frame: &[u8]) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Intro {
+            about: About,
+        }
+        let about = serde_json::from_slice::<Intro>(frame).ok()?.about;
+        let sane = about.can.len() <= 256 && about.can.iter().all(|c| c.len() <= 64);
+        sane.then_some(about)
+    }
+}
+
+/// A message together with what this version can do. Older versions skip the extra field.
+#[derive(Serialize)]
+struct Introduced<'a, T> {
+    #[serde(flatten)]
+    msg: &'a T,
+    about: About,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Request {
@@ -265,7 +317,16 @@ pub async fn write_msg<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) 
     Ok(())
 }
 
-pub async fn read_msg<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> Result<T> {
+/// [`write_msg`] that also says what this version can do.
+pub async fn write_introduced<W: AsyncWrite + Unpin, T: Serialize>(
+    w: &mut W,
+    msg: &T,
+) -> Result<()> {
+    let about = About::this_version();
+    write_msg(w, &Introduced { msg, about }).await
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len);
@@ -274,5 +335,19 @@ pub async fn read_msg<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) -> R
     }
     let mut buf = vec![0u8; len as usize];
     r.read_exact(&mut buf).await?;
-    Ok(serde_json::from_slice(&buf)?)
+    Ok(buf)
+}
+
+/// `None`: a well-formed message that this version does not know.
+pub fn parse<T: DeserializeOwned>(frame: &[u8]) -> Result<Option<T>> {
+    #[derive(Deserialize)]
+    struct Tag {
+        #[serde(rename = "t")]
+        _t: String,
+    }
+    match serde_json::from_slice(frame) {
+        Ok(m) => Ok(Some(m)),
+        Err(_) if serde_json::from_slice::<Tag>(frame).is_ok() => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }

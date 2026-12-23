@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
+use futures_util::FutureExt;
 use iroh::{endpoint::presets, Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,8 +42,8 @@ pub use household::RelaySetting;
 pub use household::{AdminOp, Cap, Device, Role, Rule, SignedSnapshot, Snapshot, User};
 use hub::{HubCore, Outcome};
 use mailbox::{Item, Kind, Mailbox, Payload};
-use proto::{read_msg, write_msg, Request, Response};
-pub use proto::{FilesOp, PhoneOp, RemoteInput, ScreenOp, SmsOp};
+use proto::{parse, read_frame, write_introduced, write_msg, Request, Response};
+pub use proto::{About, FilesOp, PhoneOp, RemoteInput, ScreenOp, SmsOp};
 pub use shelf::{Audience, ShelfItem};
 pub use store::Peer;
 use store::Store;
@@ -354,6 +355,8 @@ struct Inner {
     relay_applied: Mutex<Option<crate::household::RelaySetting>>,
     /// Queued items that could not be taken over yet.
     backoff: Mutex<Backoff>,
+    /// What the other devices can do, as they last said (see [`Node::about`]).
+    abouts: Mutex<HashMap<String, About>>,
     /// Damaged files found at the start (see [`Node::problems`]).
     problems: Vec<String>,
 }
@@ -449,6 +452,7 @@ impl Node {
                 next_call: std::sync::atomic::AtomicU64::new(1),
                 relay_applied: Mutex::new(None),
                 backoff: Mutex::new(Backoff::default()),
+                abouts: Mutex::new(HashMap::new()),
                 problems,
             }),
         };
@@ -468,6 +472,22 @@ impl Node {
     /// This device's public identity.
     pub fn id(&self) -> EndpointId {
         self.inner.endpoint.id()
+    }
+
+    /// What the version on another device can do. `None`: no exchange with it since the start, or
+    /// it has version 0.5.5 or older.
+    pub fn about(&self, id: &str) -> Option<About> {
+        self.inner.abouts.lock().unwrap().get(id).cloned()
+    }
+
+    /// Remember what `id` said about itself; its last word counts. Only after an exchange that was
+    /// not refused, so strangers leave nothing here.
+    fn learn(&self, id: &str, about: Option<About>) {
+        let mut g = self.inner.abouts.lock().unwrap();
+        match about {
+            Some(a) => g.insert(id.to_string(), a),
+            None => g.remove(id),
+        };
     }
 
     /// This device's display name.
@@ -1478,9 +1498,9 @@ impl Node {
         .map_err(|_| anyhow!("server unreachable"))?;
         let conn = ctx(conn)?;
         let (mut send, mut recv) = ctx(conn.open_bi().await)?;
-        write_msg(&mut send, &Request::ShelfGet { id: id.to_string() }).await?;
+        write_introduced(&mut send, &Request::ShelfGet { id: id.to_string() }).await?;
         ctx(send.finish())?;
-        let item = match read_msg::<_, Response>(&mut recv).await? {
+        let item = match self.read_answer(&conn, &mut recv).await? {
             Response::ShelfItem { item } => item,
             Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
@@ -1576,9 +1596,9 @@ impl Node {
         .map_err(|_| anyhow!("server unreachable"))?;
         let conn = ctx(conn)?;
         let (mut send, mut recv) = ctx(conn.open_bi().await)?;
-        write_msg(&mut send, &Request::Fetch { id: e.id.clone() }).await?;
+        write_introduced(&mut send, &Request::Fetch { id: e.id.clone() }).await?;
         ctx(send.finish())?;
-        let entry = match read_msg::<_, Response>(&mut recv).await? {
+        let entry = match self.read_answer(&conn, &mut recv).await? {
             Response::Entry { entry } => entry,
             Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
@@ -1750,10 +1770,26 @@ impl Node {
         .map_err(|_| anyhow::Error::new(Unreachable("timeout".into())))?;
         let conn = conn.map_err(|e| anyhow::Error::new(Unreachable(e.to_string())))?;
         let (mut send, mut recv) = ctx(conn.open_bi().await)?;
-        write_msg(&mut send, &req).await?;
+        write_introduced(&mut send, &req).await?;
+        // The other side may answer (and stop listening) before it has everything.
+        match Self::send_body(&mut send, body).await {
+            Ok(()) => ctx(send.finish())?,
+            Err(e) => {
+                let stopped = send.stopped().now_or_never();
+                if !matches!(stopped, Some(Ok(Some(_)))) {
+                    return Err(e);
+                }
+            }
+        }
+        let resp = self.read_answer(&conn, &mut recv).await?;
+        conn.close(0u32.into(), b"done");
+        Ok(resp)
+    }
+
+    async fn send_body(send: &mut iroh::endpoint::SendStream, body: Option<Body>) -> Result<()> {
         match body {
             Some(Body::Plain(mut file, len)) => {
-                let copied = tokio::io::copy(&mut file, &mut send).await?;
+                let copied = tokio::io::copy(&mut file, send).await?;
                 if copied != len {
                     bail!("file changed while sending");
                 }
@@ -1779,9 +1815,39 @@ impl Node {
             }
             None => {}
         }
-        ctx(send.finish())?;
-        let resp: Response = read_msg(&mut recv).await?;
-        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    /// Read the answer to a request, and what the other side can do.
+    async fn read_answer(
+        &self,
+        conn: &iroh::endpoint::Connection,
+        recv: &mut iroh::endpoint::RecvStream,
+    ) -> Result<Response> {
+        use iroh::endpoint::ConnectionError::ApplicationClosed;
+        let id = conn.remote_id().to_string();
+        let frame = match read_frame(recv).await {
+            Ok(f) => f,
+            // Versions up to 0.5.5 hang up when they do not know the request.
+            Err(e)
+                if self.about(&id).is_none()
+                    && (matches!(conn.close_reason(), Some(ApplicationClosed(_)))
+                        || e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)) =>
+            {
+                bail!(
+                    "the other device ended the connection without an answer. \
+                     It may have an older version of Zima Connect"
+                )
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(resp) = parse(&frame)? else {
+            bail!("the other device has a newer version of Zima Connect. Update this one")
+        };
+        if !matches!(resp, Response::Err { .. }) {
+            self.learn(&id, About::of(&frame));
+        }
         Ok(resp)
     }
 
@@ -1821,7 +1887,19 @@ impl Node {
         let conn = ctx(incoming.await)?;
         let remote = conn.remote_id().to_string();
         let (mut send, mut recv) = ctx(conn.accept_bi().await)?;
-        let req: Request = read_msg(&mut recv).await?;
+        let frame = read_frame(&mut recv).await?;
+        let Some(req) = parse::<Request>(&frame)? else {
+            // Data may follow that nobody here can use.
+            let _ = recv.stop(0u32.into());
+            let message = format!(
+                "{} does not know this request. It needs a newer version of Zima Connect",
+                self.device_name()
+            );
+            write_msg(&mut send, &Response::Err { message }).await?;
+            ctx(send.finish())?;
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            return Ok(());
+        };
 
         let mut stream_after: Option<PathBuf> = None;
         let resp = match &req {
@@ -1890,7 +1968,12 @@ impl Node {
             }
             _ => self.handle_device_request(&req, &mut recv, &remote).await?,
         };
-        write_msg(&mut send, &resp).await?;
+        if matches!(resp, Response::Err { .. }) {
+            write_msg(&mut send, &resp).await?;
+        } else {
+            self.learn(&remote, About::of(&frame));
+            write_introduced(&mut send, &resp).await?;
+        }
         if let Some(p) = stream_after {
             let mut f = tokio::fs::File::open(p).await?;
             tokio::io::copy(&mut f, &mut send).await?;
