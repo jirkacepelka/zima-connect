@@ -76,8 +76,18 @@ fn main() {
             let download_dir_copy = cfg.download_dir.clone();
             // Previews of shelf files are served from the cache folder through the asset protocol.
             let _ = app.asset_protocol_scope().allow_directory(cfg.data_dir.join("shelf-cache"), true);
-            let node = tauri::async_runtime::block_on(Node::start(cfg))
-                .map_err(|e| format!("could not start P2P node: {e:#}"))?;
+            let node = match tauri::async_runtime::block_on(Node::start(cfg)) {
+                Ok(n) => n,
+                Err(e) => {
+                    // Without this the app would just vanish.
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("Zima Connect could not start")
+                        .set_description(format!("{e:#}"))
+                        .show();
+                    std::process::exit(1);
+                }
+            };
             if settings_problem.is_some() {
                 let _ = settings::save(&data_dir_copy, &prefs);
             }

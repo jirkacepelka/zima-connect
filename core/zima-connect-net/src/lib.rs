@@ -2332,16 +2332,38 @@ fn damaged(path: &Path, why: &anyhow::Error) -> Result<String> {
     Ok(m)
 }
 
+/// A new key only when there is none. Replacing a damaged one would silently void every pairing.
 fn load_or_create_key(path: &Path) -> Result<SecretKey> {
-    if let Ok(bytes) = std::fs::read(path) {
-        if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-            return Ok(SecretKey::from_bytes(&arr));
-        }
+    if let Some(bytes) = safefile::read(path)? {
+        let key = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+            anyhow!(
+                "the key of this device ({}) is damaged. Restore the file from a backup, or \
+                 remove it to start as a new device; then every pairing has to be made again",
+                path.display()
+            )
+        })?;
+        restrict(path);
+        return Ok(SecretKey::from_bytes(&key));
     }
     let key = SecretKey::generate();
-    std::fs::write(path, key.to_bytes())?;
+    safefile::write_private(path, &key.to_bytes())?;
     Ok(key)
 }
+
+/// Keys written by older versions were readable by everybody on the computer.
+#[cfg(unix)]
+fn restrict(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let open = std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
+    if open {
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!("others can read {}: {e}", path.display());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict(_: &Path) {}
 
 /// Sanitised, collision-free destination path inside `dir`.
 async fn unique_path(dir: &Path, name: &str) -> PathBuf {

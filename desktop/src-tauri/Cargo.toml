@@ -27,6 +27,8 @@ drag = "2"
 reqwest = { version = "0.13", features = ["json", "stream"] }
 sha2 = "0.10"
 enigo = "0.3"
+# Same version and backend tauri-plugin-dialog uses: says why the app could not start.
+rfd = { version = "0.17", default-features = false }
 
 # Serverless P2P transport (iroh)
 zima-connect-net = { path = "../../core/zima-connect-net" }
