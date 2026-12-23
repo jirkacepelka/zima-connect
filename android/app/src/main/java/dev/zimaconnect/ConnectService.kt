@@ -125,7 +125,15 @@ class ConnectService : Service() {
                 AppModel.log("file", "Received $name", "from $from with LocalSend · $shown")
                 notify("File from $from", "$name saved in $shown")
             }
+            "lagged" -> scope.launch { missed(ev) }
         }
+    }
+
+    /** Events were lost in a burst: say so and load the current state again. */
+    private suspend fun missed(ev: JSONObject) {
+        AppModel.log("problem", "Too much arrived at once", "${ev.optLong("missed")} events were skipped", ok = false)
+        Ringer.stop(this) // the "stop ringing" may be among them
+        runCatching { AppModel.refresh() }
     }
 
     private suspend fun handle(ev: JSONObject) {
@@ -200,6 +208,7 @@ class ConnectService : Service() {
             }
             "remote" -> remote(ev.getJSONObject("input"))
             "paired", "joined", "household_updated" -> AppModel.refresh()
+            "lagged" -> scope.launch { missed(ev) } // keep reading: the queue is full
         }
     }
 

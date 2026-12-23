@@ -10,6 +10,7 @@
 //!   policy between people; devices find and authorise each other from it.
 //! * **Direct pairing** (no server): [`Node::pairing_ticket`] / [`Node::pair`].
 
+mod events;
 mod household;
 mod hub;
 pub mod localfs;
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 
+pub use events::{next_event, Next};
 pub use household::RelaySetting;
 pub use household::{AdminOp, Cap, Device, Role, Rule, SignedSnapshot, Snapshot, User};
 use hub::{HubCore, Outcome};
@@ -425,7 +427,7 @@ impl Node {
         };
 
         let name = cfg.device_name.clone();
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = broadcast::channel(events::QUEUE);
         let node = Node {
             inner: Arc::new(Inner {
                 endpoint,

@@ -8,7 +8,7 @@
   import Home from '$lib/Home.svelte';
   import PhoneOverlay from '$lib/PhoneOverlay.svelte';
   import MessagesView from '$lib/MessagesView.svelte';
-  import { wirePhone } from '$lib/phone.svelte';
+  import { recheckLine, wirePhone } from '$lib/phone.svelte';
   import { loadPrefs } from '$lib/prefs.svelte';
   import SettingsView from '$lib/SettingsView.svelte';
   import HouseholdView from '$lib/HouseholdView.svelte';
@@ -147,6 +147,13 @@
       .then(async ({ listen }) => {
         unlistenLs.push(await listen<LsIncoming>('ls-incoming', (e) => (incoming = e.payload)));
         unlistenLs.push(await listen('ls-done', () => refresh()));
+        // Some events were lost: load everything again, also what only events tell.
+        unlistenLs.push(
+          await listen('resync', () => {
+            refresh();
+            recheckLine();
+          })
+        );
       })
       .catch(() => {});
     const firstCheck = setTimeout(checkUpdate, 8000);

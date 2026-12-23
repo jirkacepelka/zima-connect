@@ -334,7 +334,7 @@ impl LocalSend {
             .await
             .context("the LocalSend port is in use")?;
         let port = listener.local_addr()?.port();
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = broadcast::channel(crate::events::QUEUE);
         let ls = LocalSend {
             inner: Arc::new(Inner {
                 alias: Mutex::new(cfg.alias),

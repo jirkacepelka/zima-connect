@@ -18,7 +18,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_notification::NotificationExt;
 use zima_connect_net::localsend::{self, LocalSend, LsEvent};
 use zima_connect_net::quickshare::{self, QsEvent, QuickShare};
-use zima_connect_net::{Event, Node, NodeConfig};
+use zima_connect_net::{next_event, Event, Next, Node, NodeConfig};
 
 use state::AppState;
 
@@ -35,6 +35,14 @@ fn show_main(app: &tauri::AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+/// Events were lost in a burst. Say so and let the window load everything again.
+fn missed<T>(app: &tauri::AppHandle, state: &AppState, next: Next<T>) {
+    let Next::Missed(n) = next else { return };
+    eprintln!("{n} events were missed");
+    state.log("problem", "Too much arrived at once", format!("{n} events were skipped; what is shown was loaded again"), false, None);
+    let _ = app.emit("resync", ());
 }
 
 fn main() {
@@ -135,7 +143,11 @@ fn main() {
                 let state = state.clone();
                 let mut rx = qs.subscribe();
                 tauri::async_runtime::spawn(async move {
-                    while let Ok(ev) = rx.recv().await {
+                    while let Some(next) = next_event(&mut rx).await {
+                        let Next::Event(ev) = next else {
+                            missed(&handle, &state, next);
+                            continue;
+                        };
                         match ev {
                             QsEvent::Incoming { session, from, pin, files } => {
                                 show_main(&handle);
@@ -164,7 +176,11 @@ fn main() {
                 let state = state.clone();
                 let mut rx = ls.subscribe();
                 tauri::async_runtime::spawn(async move {
-                    while let Ok(ev) = rx.recv().await {
+                    while let Some(next) = next_event(&mut rx).await {
+                        let Next::Event(ev) = next else {
+                            missed(&handle, &state, next);
+                            continue;
+                        };
                         match ev {
                             LsEvent::Incoming { session, from, files } => {
                                 show_main(&handle);
@@ -231,7 +247,11 @@ fn main() {
             let handle = app.handle().clone();
             let mut rx = node.subscribe();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
+                while let Some(next) = next_event(&mut rx).await {
+                    let Next::Event(ev) = next else {
+                        missed(&handle, &state, next);
+                        continue;
+                    };
                     match ev {
                         Event::Clipboard { from_name, text, .. } => {
                             if !state.settings.lock().unwrap().clipboard_in { continue; }

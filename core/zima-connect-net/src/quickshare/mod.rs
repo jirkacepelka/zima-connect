@@ -151,7 +151,7 @@ impl QuickShare {
             .await
             .context("listening for Quick Share")?;
         let port = listener.local_addr()?.port();
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = broadcast::channel(crate::events::QUEUE);
         let mut id = [0u8; 4];
         let alnum = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         for b in id.iter_mut() {

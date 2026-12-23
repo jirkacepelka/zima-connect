@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use zima_connect_net::localsend::{self, LocalSend, LsEvent};
+use zima_connect_net::{next_event as next_event_of, Next};
 use zima_connect_net::{AdminOp, Event, Node, NodeConfig, RemoteInput, SmsOp};
 
 static RT: OnceLock<Runtime> = OnceLock::new();
@@ -177,8 +178,9 @@ async fn dispatch(method: &str, args_json: &str) -> anyhow::Result<Value> {
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("LocalSend is not running"))?;
             let mut rx = rx.lock().await;
-            match tokio::time::timeout(Duration::from_secs(30), rx.recv()).await {
-                Ok(Ok(ev)) => serde_json::to_value(ev)?,
+            match tokio::time::timeout(Duration::from_secs(30), next_event_of(&mut rx)).await {
+                Ok(Some(Next::Event(ev))) => serde_json::to_value(ev)?,
+                Ok(Some(Next::Missed(n))) => lagged(n),
                 _ => Value::Null,
             }
         }
@@ -296,14 +298,20 @@ async fn dispatch(method: &str, args_json: &str) -> anyhow::Result<Value> {
     })
 }
 
+/// Events were lost because the app was too slow: it should load its state again.
+fn lagged(missed: u64) -> Value {
+    json!({ "kind": "lagged", "missed": missed })
+}
+
 /// Wait up to `timeout_ms` for the next event; `None` on timeout.
 pub fn next_event(timeout_ms: u64) -> Option<String> {
     let rx = EVENTS.get()?;
     let mut rx = rx.lock().ok()?;
     rt().block_on(async {
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx.recv()).await {
-            Ok(Ok(ev)) => serde_json::to_string(&ev).ok(),
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => Some("{\"kind\":\"lagged\"}".into()),
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), next_event_of(&mut rx)).await
+        {
+            Ok(Some(Next::Event(ev))) => serde_json::to_string(&ev).ok(),
+            Ok(Some(Next::Missed(n))) => Some(lagged(n).to_string()),
             _ => None,
         }
     })

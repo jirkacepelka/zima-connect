@@ -38,6 +38,20 @@ export async function wirePhone() {
   });
 }
 
+/** The end of a call may have been missed: ask the phone what its line is doing. */
+export async function recheckLine() {
+  if (phone.line === 'idle' || !phone.device) return;
+  try {
+    const s = (await api.phoneOp(phone.device, { op: 'state' })) as { state?: string } | null;
+    if (s?.state === 'idle') {
+      phone.line = 'idle';
+      phone.muted = false;
+    }
+  } catch {
+    /* not reachable: the call may still be on */
+  }
+}
+
 async function run(op: Parameters<typeof api.phoneOp>[1]) {
   phone.error = '';
   try {
