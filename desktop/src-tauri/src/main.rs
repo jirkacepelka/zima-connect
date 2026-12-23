@@ -3,6 +3,7 @@
 
 mod commands;
 mod files;
+mod offers;
 mod remote;
 mod settings;
 mod state;
@@ -14,7 +15,6 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
-use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_notification::NotificationExt;
 use zima_connect_net::localsend::{self, LocalSend, LsEvent};
 use zima_connect_net::quickshare::{self, QsEvent, QuickShare};
@@ -253,16 +253,8 @@ fn main() {
                         continue;
                     };
                     match ev {
-                        Event::Clipboard { from_name, text, .. } => {
-                            if !state.settings.lock().unwrap().clipboard_in { continue; }
-                            let _ = handle.clipboard().write_text(text.clone());
-                            state.log(
-                                "clipboard",
-                                "Clipboard received",
-                                format!("{} characters from {from_name}", text.chars().count()),
-                                true,
-                                None,
-                            );
+                        Event::Clipboard { from, from_name, text } => {
+                            offers::arrived(&handle, &state, offers::Kind::Text, &from, from_name, text);
                         }
                         Event::FileReceived { from_name, name, path, size, .. } => {
                             state.log(
@@ -312,10 +304,8 @@ fn main() {
                             }
                             let _ = handle.emit("phone-state", serde_json::json!({ "from": from, "from_name": from_name, "state": st, "number": number, "name": name }));
                         }
-                        Event::OpenUrl { from_name, url, .. } => {
-                            if !state.settings.lock().unwrap().links_in { continue; }
-                            state.log("link", "Link opened", format!("from {from_name}"), true, None);
-                            let _ = open::that(&url);
+                        Event::OpenUrl { from, from_name, url } => {
+                            offers::arrived(&handle, &state, offers::Kind::Link, &from, from_name, url);
                         }
                         Event::Battery { from, percent, charging, .. } => {
                             state.batteries.lock().unwrap().insert(from, (percent, charging));
@@ -422,6 +412,9 @@ fn main() {
             commands::pair_device,
             commands::unpair_device,
             commands::set_peer_caps,
+            commands::get_offers,
+            commands::accept_offer,
+            commands::dismiss_offer,
             commands::send_clipboard,
             commands::send_file,
             commands::ring_device,

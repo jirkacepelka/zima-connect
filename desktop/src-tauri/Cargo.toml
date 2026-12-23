@@ -33,6 +33,12 @@ rfd = { version = "0.17", default-features = false }
 # Serverless P2P transport (iroh)
 zima-connect-net = { path = "../../core/zima-connect-net" }
 
+# Notifications with a button. Same versions tauri-plugin-notification uses.
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8"
+[target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = "4"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

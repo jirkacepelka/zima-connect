@@ -162,13 +162,25 @@
     </div>
     <div class="sub" style="padding:14px 20px 4px;font-weight:600">Receive from other devices</div>
     <div class="row">
-      <div class="grow"><div class="name">Clipboard</div><div class="sub">Text other devices send lands in this computer’s clipboard.</div></div>
+      <div class="grow"><div class="name">Clipboard</div><div class="sub">Other devices may send texts here. You get a notification with a Copy button.</div></div>
       <label class="switch"><input type="checkbox" role="switch" aria-label="Clipboard" checked={prefs.clipboard_in} onchange={(e) => save({ clipboard_in: e.currentTarget.checked })} /><i></i></label>
     </div>
+    {#if prefs.clipboard_in}
+      <div class="row">
+        <div class="grow"><div class="name">Copy texts without asking</div><div class="sub">Only from your own devices on your server. Replaces what you have copied here.</div></div>
+        <label class="switch"><input type="checkbox" role="switch" aria-label="Copy texts without asking" checked={prefs.clipboard_auto} onchange={(e) => save({ clipboard_auto: e.currentTarget.checked })} /><i></i></label>
+      </div>
+    {/if}
     <div class="row">
-      <div class="grow"><div class="name">Links</div><div class="sub">Web links other devices send open in your browser.</div></div>
+      <div class="grow"><div class="name">Links</div><div class="sub">Other devices may send web links here. You get a notification with an Open button.</div></div>
       <label class="switch"><input type="checkbox" role="switch" aria-label="Links" checked={prefs.links_in} onchange={(e) => save({ links_in: e.currentTarget.checked })} /><i></i></label>
     </div>
+    {#if prefs.links_in}
+      <div class="row">
+        <div class="grow"><div class="name">Open links without asking</div><div class="sub">Only from your own devices on your server.</div></div>
+        <label class="switch"><input type="checkbox" role="switch" aria-label="Open links without asking" checked={prefs.links_auto} onchange={(e) => save({ links_auto: e.currentTarget.checked })} /><i></i></label>
+      </div>
+    {/if}
     <div class="row">
       <div class="grow"><div class="name">Find my device</div><div class="sub">Let other devices make this computer ring.</div></div>
       <label class="switch"><input type="checkbox" role="switch" aria-label="Find my device" checked={prefs.ring_in} onchange={(e) => save({ ring_in: e.currentTarget.checked })} /><i></i></label>

@@ -14,7 +14,7 @@
   import HouseholdView from '$lib/HouseholdView.svelte';
   import UpdateDialog from '$lib/UpdateDialog.svelte';
   import Logo from '$lib/Logo.svelte';
-  import { api, errText, type Activity, type Contact, type Household, type LsIncoming, type LsPeer, type UpdateInfo } from '$lib/api';
+  import { api, errText, type Activity, type Contact, type Household, type LsIncoming, type LsPeer, type Offer, type UpdateInfo } from '$lib/api';
   import { size } from '$lib/devices';
 
   type View = 'home' | 'device' | 'messages' | 'activity' | 'people' | 'settings';
@@ -76,6 +76,23 @@
     }
   }
   let incoming = $state<LsIncoming | null>(null);
+
+  // Texts and links other devices sent: nothing is copied or opened until you say so.
+  let offers = $state<Offer[]>([]);
+  const loadOffers = () => api.offers().then((o) => (offers = o)).catch(() => {});
+  async function acceptOffer(o: Offer) {
+    try {
+      await api.acceptOffer(o.id);
+      if (o.kind === 'text') say('Copied');
+    } catch (e) {
+      say(errText(e), true);
+    }
+    loadOffers();
+  }
+  async function dismissOffer(o: Offer) {
+    await api.dismissOffer(o.id).catch(() => {});
+    loadOffers();
+  }
   async function decideIncoming(accept: boolean) {
     const i = incoming;
     incoming = null;
@@ -142,11 +159,13 @@
     refresh();
     loadPrefs();
     wirePhone().catch(() => {});
+    loadOffers();
     const unlistenLs: (() => void)[] = [];
     import('@tauri-apps/api/event')
       .then(async ({ listen }) => {
         unlistenLs.push(await listen<LsIncoming>('ls-incoming', (e) => (incoming = e.payload)));
         unlistenLs.push(await listen('ls-done', () => refresh()));
+        unlistenLs.push(await listen('offers', loadOffers));
         // Some events were lost: load everything again, also what only events tell.
         unlistenLs.push(
           await listen('resync', () => {
@@ -391,6 +410,14 @@
           <button class="upd" onclick={() => (updateOpen = true)}>Update</button>
         </div>
       {/if}
+      {#each offers as o (o.id)}
+        <div class="banner" role="status">
+          <Icon name={o.kind === 'link' ? 'globe' : 'clipboard'} size={16} />
+          <div class="grow offer"><b>{o.kind === 'link' ? 'Link' : 'Text'} from {o.from_name}</b> {o.value.slice(0, 200)}</div>
+          <button class="link" onclick={() => dismissOffer(o)}>Dismiss</button>
+          <button class="upd" onclick={() => acceptOffer(o)}>{o.kind === 'link' ? 'Open' : 'Copy'}</button>
+        </div>
+      {/each}
       {#if !loaded}
         <div class="center"><div class="spinner"></div></div>
       {:else if view === 'settings'}
@@ -737,6 +764,11 @@
   .banner .grow {
     flex: 1;
     min-width: 200px;
+  }
+  .banner .offer {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .hero {
     max-width: 420px;

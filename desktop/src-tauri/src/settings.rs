@@ -32,6 +32,12 @@ pub struct Settings {
     pub clipboard_in: bool,
     #[serde(default = "yes")]
     pub links_in: bool,
+    /// Texts from the user's own devices replace the clipboard without asking.
+    #[serde(default)]
+    pub clipboard_auto: bool,
+    /// Links from the user's own devices open without asking.
+    #[serde(default)]
+    pub links_auto: bool,
     #[serde(default = "yes")]
     pub ring_in: bool,
     #[serde(default = "yes")]
@@ -57,7 +63,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { background: true, autostart: true, allow_remote: false, localsend: true, quickshare: true, share_files: false, clipboard_in: true, links_in: true, ring_in: true, notifications_in: true, phone_calls: true, sms: true, show_shelf: true, show_send: true, show_activity: true }
+        Self { background: true, autostart: true, allow_remote: false, localsend: true, quickshare: true, share_files: false, clipboard_in: true, links_in: true, clipboard_auto: false, links_auto: false, ring_in: true, notifications_in: true, phone_calls: true, sms: true, show_shelf: true, show_send: true, show_activity: true }
     }
 }
 

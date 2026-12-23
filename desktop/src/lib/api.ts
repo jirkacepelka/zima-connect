@@ -60,8 +60,10 @@ export type UpdateInfo = {
 };
 export type SmsThread = { id: string; address: string; name: string | null; snippet: string; date: number; unread: boolean };
 export type SmsMessage = { id: string; address: string; body: string; date: number; outgoing: boolean };
-export type Settings = { background: boolean; autostart: boolean; allow_remote: boolean; localsend: boolean; quickshare: boolean; share_files: boolean; clipboard_in: boolean; links_in: boolean; ring_in: boolean; notifications_in: boolean; phone_calls: boolean; sms: boolean; show_shelf: boolean; show_send: boolean; show_activity: boolean };
+export type Settings = { background: boolean; autostart: boolean; allow_remote: boolean; localsend: boolean; quickshare: boolean; share_files: boolean; clipboard_in: boolean; links_in: boolean; clipboard_auto: boolean; links_auto: boolean; ring_in: boolean; notifications_in: boolean; phone_calls: boolean; sms: boolean; show_shelf: boolean; show_send: boolean; show_activity: boolean };
 export type LsPeer = { fingerprint: string; alias: string; model: string | null; device_type: string; ip: string; port: number; https: boolean };
+/** A text or link another device sent, waiting for the user. */
+export type Offer = { id: number; kind: 'text' | 'link'; from_name: string; value: string };
 export type LsIncoming = { session: string; from: string; pin?: string; via?: string; files: { id: string; name: string; size: number }[] };
 export type RemoteInput =
   | { k: 'move'; dx: number; dy: number }
@@ -114,6 +116,9 @@ export const api = {
   admin: (op: AdminOp) => invoke<string | null>('household_admin', { op }),
   pairingCode: () => invoke<string>('create_pairing_code'),
   pair: (code: string) => invoke<string>('pair_device', { code }),
+  offers: () => invoke<Offer[]>('get_offers'),
+  acceptOffer: (id: number) => invoke<void>('accept_offer', { id }),
+  dismissOffer: (id: number) => invoke<void>('dismiss_offer', { id }),
   setPeerCaps: (id: string, caps: Cap[]) => invoke<void>('set_peer_caps', { id, caps }),
   unpair: (id: string) => invoke<void>('unpair_device', { id }),
   sendClipboard: (peerId: string) => invoke<Delivery>('send_clipboard', { peerId }),

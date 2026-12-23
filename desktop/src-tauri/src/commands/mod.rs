@@ -534,6 +534,23 @@ pub async fn pair_device(code: String, state: State<'_, SharedState>) -> Result<
     }
 }
 
+/// Texts and links that arrived and wait for the user.
+#[tauri::command]
+pub fn get_offers(state: State<'_, SharedState>) -> Vec<crate::offers::Offer> {
+    state.offers.all()
+}
+
+/// Copy the text or open the link.
+#[tauri::command]
+pub fn accept_offer(id: u64, app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
+    crate::offers::accept(&app, &state, id)
+}
+
+#[tauri::command]
+pub fn dismiss_offer(id: u64, state: State<'_, SharedState>) {
+    let _ = state.offers.take(id);
+}
+
 /// Choose what a directly paired device may do on this computer.
 #[tauri::command]
 pub fn set_peer_caps(id: String, caps: Vec<Cap>, state: State<'_, SharedState>) -> Result<(), String> {

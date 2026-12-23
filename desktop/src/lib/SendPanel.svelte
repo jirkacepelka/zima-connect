@@ -95,7 +95,7 @@
   function addText(raw: string) {
     const t = raw.trim();
     if (!t) return;
-    if (URL_RE.test(t)) staged.push({ id: nextId++, kind: 'link', label: t.replace(/^https?:\/\//, ''), detail: 'opens in the browser', value: t, state: 'ready' });
+    if (URL_RE.test(t)) staged.push({ id: nextId++, kind: 'link', label: t.replace(/^https?:\/\//, ''), detail: 'link', value: t, state: 'ready' });
     else staged.push({ id: nextId++, kind: 'text', label: t.length > 48 ? t.slice(0, 48) + '…' : t, detail: `${t.length} characters`, value: t, state: 'ready' });
   }
   function choosePeer(id: string) {

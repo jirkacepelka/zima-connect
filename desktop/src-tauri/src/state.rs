@@ -8,6 +8,7 @@ use zima_connect_net::localsend::LocalSend;
 use zima_connect_net::quickshare::QuickShare;
 use zima_connect_net::Node;
 
+use crate::offers::Offers;
 use crate::settings::Settings;
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,6 +39,8 @@ pub struct AppState {
     pub settings: Mutex<Settings>,
     /// device id -> (percent, charging) as last reported by that device.
     pub batteries: Mutex<HashMap<String, (u8, bool)>>,
+    /// Texts and links waiting for the user.
+    pub offers: Offers,
 }
 
 impl AppState {
@@ -53,6 +56,7 @@ impl AppState {
             data_dir,
             settings: Mutex::new(settings),
             batteries: Mutex::new(HashMap::new()),
+            offers: Offers::default(),
         }
     }
 

@@ -143,7 +143,7 @@
     if (URL_RE.test(t) || /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(t)) {
       const url = URL_RE.test(t) ? t : `https://${t}`;
       if (!can('clipboard')) return say(why('clipboard'), true);
-      staged.push({ id: nextId++, kind: 'link', label: url.replace(/^https?:\/\//, ''), detail: 'opens in the browser', value: url, state: 'ready' });
+      staged.push({ id: nextId++, kind: 'link', label: url.replace(/^https?:\/\//, ''), detail: 'link', value: url, state: 'ready' });
     } else {
       if (!can('clipboard')) return say(why('clipboard'), true);
       staged.push({ id: nextId++, kind: 'text', label: t.length > 48 ? t.slice(0, 48) + '…' : t, detail: `${t.length} characters`, value: t, state: 'ready' });

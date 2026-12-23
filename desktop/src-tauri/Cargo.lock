@@ -8719,6 +8719,7 @@ dependencies = [
  "drag",
  "enigo",
  "futures-util",
+ "notify-rust",
  "open",
  "reqwest",
  "rfd",
@@ -8732,6 +8733,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
+ "tauri-winrt-notification",
  "tokio",
  "zima-connect-net",
 ]

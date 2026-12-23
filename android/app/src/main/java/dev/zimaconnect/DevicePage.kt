@@ -102,7 +102,7 @@ fun DevicePage(c: Contact, say: (String) -> Unit) {
         val isUrl = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE).matches(t) || Regex("^[\\w-]+(\\.[\\w-]+)+(/\\S*)?$").matches(t)
         if (isUrl) {
             val url = if (t.startsWith("http", true)) t else "https://$t"
-            staged.add(Staged("link", url.removePrefix("https://").removePrefix("http://"), "opens in the browser", value = url))
+            staged.add(Staged("link", url.removePrefix("https://").removePrefix("http://"), "link", value = url))
         } else {
             staged.add(Staged("text", if (t.length > 48) t.take(48) + "…" else t, "${t.length} characters", value = t))
         }
