@@ -10,6 +10,7 @@
 //!   policy between people; devices find and authorise each other from it.
 //! * **Direct pairing** (no server): [`Node::pairing_ticket`] / [`Node::pair`].
 
+mod delivered;
 mod events;
 mod household;
 mod hub;
@@ -363,6 +364,10 @@ struct Inner {
     relay_applied: Mutex<Option<crate::household::RelaySetting>>,
     /// Queued items that could not be taken over yet.
     backoff: Mutex<Backoff>,
+    /// Queued items that were.
+    delivered: Mutex<delivered::Delivered>,
+    /// One look into the queue at a time, or an item could be taken twice.
+    pulling: tokio::sync::Mutex<()>,
     links: Links,
     /// The server announced a change, or this device joined one: ask now.
     wake: tokio::sync::Notify,
@@ -449,6 +454,7 @@ impl Node {
         };
 
         let name = cfg.device_name.clone();
+        let delivered = delivered::Delivered::load(cfg.data_dir.join("delivered.json"));
         let version = hub.as_ref().map(|h| h.version()).unwrap_or(0);
         let (events, _) = broadcast::channel(events::QUEUE);
         let node = Node {
@@ -467,6 +473,8 @@ impl Node {
                 next_call: std::sync::atomic::AtomicU64::new(1),
                 relay_applied: Mutex::new(None),
                 backoff: Mutex::new(Backoff::default()),
+                delivered: Mutex::new(delivered),
+                pulling: tokio::sync::Mutex::new(()),
                 links: Links::default(),
                 wake: tokio::sync::Notify::new(),
                 announced: std::sync::atomic::AtomicU64::new(version),
@@ -1581,6 +1589,7 @@ impl Node {
 
     /// `patient`: leave out items that failed a moment ago (see [`Backoff`]).
     async fn pull(&self, patient: bool) -> Result<usize> {
+        let _one = self.inner.pulling.lock().await;
         let hub = {
             let g = self.inner.membership.lock().unwrap();
             match g.as_ref() {
@@ -1603,6 +1612,10 @@ impl Node {
             if patient && !self.inner.backoff.lock().unwrap().due(&e.id) {
                 continue;
             }
+            if self.was_delivered(&e) {
+                self.take_off(&hub, &e.id).await;
+                continue;
+            }
             match self.fetch_entry(&hub, &e).await {
                 Ok(()) => n += 1,
                 Err(err) => {
@@ -1620,6 +1633,9 @@ impl Node {
         let Response::Entry { entry } = answer else {
             bail!("unexpected response")
         };
+        if self.was_delivered(&entry) {
+            bail!("the server sent something else than it listed");
+        }
         let result = self.open_entry(&entry, &mut recv).await;
         drop(busy);
         // The server deletes its only copy on Ack: only after delivery, or when it can never work.
@@ -1628,11 +1644,22 @@ impl Node {
             Err(e) => e.downcast_ref::<Unusable>().is_some(),
         };
         if done {
-            let _ = self
-                .request(hub.clone(), Request::Ack { id: entry.id }, None)
-                .await;
+            self.take_off(hub, &entry.id).await;
         }
         result
+    }
+
+    /// Tell the server to delete an item.
+    async fn take_off(&self, hub: &EndpointAddr, id: &str) {
+        let req = Request::Ack { id: id.into() };
+        if let Err(e) = self.request(hub.clone(), req, None).await {
+            tracing::debug!("could not confirm {id}: {e:#}");
+        }
+    }
+
+    fn was_delivered(&self, e: &mailbox::Entry) -> bool {
+        let meta = base64::engine::general_purpose::STANDARD.decode(&e.item.meta);
+        meta.is_ok_and(|m| self.inner.delivered.lock().unwrap().has(&m))
     }
 
     /// Verify, authorise and decrypt one queued item, then emit it as a normal event.
@@ -1733,6 +1760,7 @@ impl Node {
             }
             _ => return Err(unusable("item kind does not match its content")),
         }
+        self.inner.delivered.lock().unwrap().add(&meta);
         Ok(())
     }
 
