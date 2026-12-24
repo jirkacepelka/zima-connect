@@ -223,7 +223,7 @@ fun HomePage(onOpen: (String) -> Unit, onAdd: () -> Unit, onHousehold: () -> Uni
                 ) {
                     Text("Keep a file here", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "Put a file on the shelf on one device and pick it up on another. Only you see it.",
+                        "Put a file on the shelf on one device and pick it up on another. It is stored on the server unencrypted, so its administrator can read it.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

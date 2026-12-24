@@ -119,7 +119,7 @@
 
 <section class="droppable" class:over={dragging && items.length > 0} aria-label="Your shelf">
   <div class="panel-head">
-    <span class="meta">Only you · reachable from all your devices</span>
+    <span class="meta">Your devices only · stored on the server unencrypted, its administrator can read it</span>
     <button class="btn btn-primary" disabled={!household} onclick={() => put(() => api.shelfPut())}><Icon name="plus" size={15} /> Add files…</button>
   </div>
 

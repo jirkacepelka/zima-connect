@@ -414,7 +414,7 @@ fun ShelfScreen(say: (String) -> Unit) {
         item {
             Spacer(Modifier.height(12.dp))
             Text(
-                "Files on the shelf are stored on your server. Direct sends and the offline queue stay end-to-end encrypted.",
+                "Files on the shelf are not encrypted on the server: its administrator can read them. Direct sends and the offline queue stay end-to-end encrypted.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

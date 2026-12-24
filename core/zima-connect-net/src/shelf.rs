@@ -1,8 +1,8 @@
 //! The shelf: a personal place on the household server for files you want to reach from any of
-//! your own devices. Only the person who put a file there can see it.
+//! your own devices. Other people of the household cannot get at it.
 //!
 //! Unlike the offline queue these are not sealed for one device: the shelf is a folder on your own
-//! server, so the server can see them.
+//! server, so whoever manages the server can read them. The apps say so.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
