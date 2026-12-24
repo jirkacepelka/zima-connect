@@ -15,6 +15,7 @@ use futures_util::FutureExt;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
 use iroh::{EndpointAddr, EndpointId};
 use tokio::io::AsyncReadExt;
+use tokio::sync::Semaphore;
 
 use crate::proto::{parse, read_frame, write_introduced, About, Refused, Request, Response};
 use crate::{ctx, seal, Body, Node, Unreachable, ALPN};
@@ -29,6 +30,16 @@ const CHECK: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(120);
 /// The same while the app is in the background on battery.
 const IDLE_BACKGROUND: Duration = Duration::from_secs(5);
+/// How long a device may take to say what it wants. Data after the request (files) has no limit.
+pub(crate) const REQUEST: Duration = Duration::from_secs(10);
+/// Connections from devices that are neither paired nor in the household (yet), all together,
+/// and how long each may stay.
+const STRANGERS: usize = 32;
+/// Connections that did not prove yet who they come from.
+const UNPROVEN: usize = 256;
+const STRANGER: Duration = Duration::from_secs(30);
+/// Connections from one known device. Versions up to 0.5.5 make one for each request.
+const PER_DEVICE: usize = 64;
 /// How often devices are checked while somebody looks at them.
 const WATCH_EVERY: Duration = Duration::from_secs(5);
 
@@ -97,12 +108,28 @@ struct Watch {
     devices: HashMap<String, Option<u64>>,
 }
 
-#[derive(Default)]
 pub(crate) struct Links {
+    unproven: Arc<Semaphore>,
+    strangers: Semaphore,
+    incoming: Mutex<HashMap<EndpointId, usize>>,
     open: Mutex<HashMap<EndpointId, Vec<Arc<Link>>>>,
     gates: Mutex<HashMap<EndpointId, Gate>>,
     watch: Mutex<Watch>,
     background: AtomicBool,
+}
+
+impl Default for Links {
+    fn default() -> Self {
+        Self {
+            unproven: Arc::new(Semaphore::new(UNPROVEN)),
+            strangers: Semaphore::new(STRANGERS),
+            incoming: Mutex::default(),
+            open: Mutex::default(),
+            gates: Mutex::default(),
+            watch: Mutex::default(),
+            background: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Links {
@@ -369,20 +396,99 @@ impl Node {
         Ok(resp)
     }
 
+    /// Is this device paired, in the household, or its server?
+    fn knows(&self, id: &EndpointId) -> bool {
+        let s = id.to_string();
+        let member = |m: &crate::Membership| m.hub.id == *id || m.snapshot.device(&s).is_some();
+        self.inner.store.lock().unwrap().contains(&s)
+            || (self.inner.membership.lock().unwrap().as_ref()).is_some_and(member)
+            || (self.inner.hub.as_ref()).is_some_and(|h| h.snapshot().device(&s).is_some())
+    }
+
+    pub(crate) fn spawn_accept_loop(&self) {
+        let node = self.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = node.inner.endpoint.accept().await {
+                let Ok(permit) = node.inner.links.unproven.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
+                let node = node.clone();
+                tokio::spawn(async move {
+                    let proven = tokio::time::timeout(REQUEST, incoming).await;
+                    drop(permit);
+                    match proven {
+                        Ok(Ok(conn)) => node.accepted(conn).await,
+                        Ok(Err(e)) => tracing::debug!("incoming connection failed: {e:#}"),
+                        Err(_) => {}
+                    }
+                });
+            }
+        });
+    }
+
+    async fn accepted(&self, conn: Connection) {
+        let link = Link::new(conn, false);
+        let id = link.conn.remote_id();
+        if !self.knows(&id) {
+            let Ok(_slot) = self.inner.links.strangers.try_acquire() else {
+                link.conn.close(0u32.into(), b"busy");
+                return;
+            };
+            // One request after another, until one makes it known (pairing, joining).
+            let talk = async {
+                while !self.knows(&id) {
+                    let next = tokio::time::timeout(REQUEST, link.conn.accept_bi()).await;
+                    let Ok(Ok((send, recv))) = next else {
+                        return;
+                    };
+                    self.handle(&link, send, recv).await;
+                }
+            };
+            let _ = tokio::time::timeout(STRANGER, talk).await;
+            if !self.knows(&id) {
+                // Let the last answer get there; nobody waits long for a silent one.
+                let _ = tokio::time::timeout(Duration::from_millis(500), link.conn.closed()).await;
+                link.conn.close(0u32.into(), b"");
+                return;
+            }
+        }
+        let incoming = &self.inner.links.incoming;
+        {
+            let mut g = incoming.lock().unwrap();
+            let n = g.entry(id).or_default();
+            if *n >= PER_DEVICE {
+                link.conn.close(0u32.into(), b"too many connections");
+                return;
+            }
+            *n += 1;
+        }
+        self.serve(&link).await;
+        let mut g = incoming.lock().unwrap();
+        if let Some(n) = g.get_mut(&id) {
+            *n -= 1;
+            if *n == 0 {
+                g.remove(&id);
+            }
+        }
+    }
+
     /// Answer the requests of the other side until the connection ends.
-    pub(crate) async fn serve(&self, link: &Arc<Link>) {
+    async fn serve(&self, link: &Arc<Link>) {
         while let Ok((send, recv)) = link.conn.accept_bi().await {
             let (node, link) = (self.clone(), link.clone());
-            tokio::spawn(async move {
-                let _busy = link.busy();
-                if let Err(e) = node.handle_stream(&link, send, recv).await {
-                    tracing::debug!("request failed: {e:#}");
-                    // Versions up to 0.5.5 wait for the answer or the end of the connection.
-                    if !link.kept.load(Ordering::SeqCst) {
-                        link.conn.close(0u32.into(), b"");
-                    }
-                }
-            });
+            tokio::spawn(async move { node.handle(&link, send, recv).await });
+        }
+    }
+
+    async fn handle(&self, link: &Arc<Link>, send: SendStream, recv: RecvStream) {
+        let _busy = link.busy();
+        if let Err(e) = self.handle_stream(link, send, recv).await {
+            tracing::debug!("request failed: {e:#}");
+            // Versions up to 0.5.5 wait for the answer or the end of the connection.
+            if !link.kept.load(Ordering::SeqCst) {
+                link.conn.close(0u32.into(), b"");
+            }
         }
     }
 

@@ -15,6 +15,7 @@ fn cfg(dir: &std::path::Path, name: &str) -> NodeConfig {
 #[tokio::test(flavor = "multi_thread")]
 async fn pair_clipboard_ring_file() {
     let tmp = std::env::temp_dir().join(format!("zc-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp); // left over from a process with the same number
     let a = Node::start(cfg(&tmp, "alice")).await.unwrap();
     let b = Node::start(cfg(&tmp, "bob")).await.unwrap();
     let mut b_events = b.subscribe();

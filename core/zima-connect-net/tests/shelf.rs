@@ -27,6 +27,7 @@ async fn invite(hub: &Node, user: Option<String>, name: Option<&str>) -> String 
 #[tokio::test(flavor = "multi_thread")]
 async fn shelf_and_remote() {
     let tmp = std::env::temp_dir().join(format!("zc-shelf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp); // left over from a process with the same number
     let hub = Node::start(cfg(&tmp, "hub", true)).await.unwrap();
     let me = Node::start(cfg(&tmp, "jiri-pc", false)).await.unwrap();
     let phone = Node::start(cfg(&tmp, "jiri-phone", false)).await.unwrap();

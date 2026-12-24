@@ -33,6 +33,7 @@ async fn first_code(hub: &Node) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn household_policy() {
     let tmp = std::env::temp_dir().join(format!("zc-house-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp); // left over from a process with the same number
     let hub = Node::start(cfg(&tmp, "hub", true)).await.unwrap();
     let me = Node::start(cfg(&tmp, "jiri-pc", false)).await.unwrap();
     let mom = Node::start(cfg(&tmp, "mama-phone", false)).await.unwrap();

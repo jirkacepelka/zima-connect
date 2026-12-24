@@ -19,6 +19,7 @@ async fn node(dir: &std::path::Path, name: &str) -> LocalSend {
 #[tokio::test(flavor = "multi_thread")]
 async fn send_and_receive() {
     let tmp = std::env::temp_dir().join(format!("zc-ls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp); // left over from a process with the same number
     let a = node(&tmp, "alice").await;
     let b = node(&tmp, "bob").await;
     let peer = a.peer_at("127.0.0.1".parse().unwrap(), b.port(), true);
@@ -81,6 +82,7 @@ async fn send_and_receive() {
 #[ignore]
 async fn discovery_by_multicast() {
     let tmp = std::env::temp_dir().join(format!("zc-ls-d-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp); // left over from a process with the same number
     let mk = |name: &str| Config {
         data_dir: tmp.join(name).join("data"),
         receive_dir: tmp.join(name).join("in"),

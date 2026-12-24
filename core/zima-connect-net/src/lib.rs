@@ -45,7 +45,7 @@ use hub::{HubCore, Outcome};
 use links::Link;
 use links::Links;
 use mailbox::{Item, Kind, Mailbox, Payload};
-use proto::{parse, read_frame, write_introduced, write_msg, Request, Response};
+use proto::{parse, read_frame_within, write_introduced, write_msg, Request, Response};
 pub use proto::{About, Code, FilesOp, PhoneOp, Refused, RemoteInput, ScreenOp, SmsOp};
 pub use shelf::{Audience, ShelfItem};
 pub use store::Peer;
@@ -1774,20 +1774,6 @@ impl Node {
         self.request(EndpointAddr::from(id), req, body).await
     }
 
-    fn spawn_accept_loop(&self) {
-        let node = self.clone();
-        tokio::spawn(async move {
-            while let Some(incoming) = node.inner.endpoint.accept().await {
-                let node = node.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = node.handle_incoming(incoming).await {
-                        tracing::debug!("incoming connection ended: {e:#}");
-                    }
-                });
-            }
-        });
-    }
-
     fn spawn_sync_loop(&self) {
         let node = self.clone();
         tokio::spawn(async move {
@@ -1858,12 +1844,6 @@ impl Node {
         }
     }
 
-    async fn handle_incoming(&self, incoming: iroh::endpoint::Incoming) -> Result<()> {
-        let link = Link::new(ctx(incoming.await)?, false);
-        self.serve(&link).await;
-        Ok(())
-    }
-
     /// Answer one request.
     async fn handle_stream(
         &self,
@@ -1872,7 +1852,7 @@ impl Node {
         mut recv: RecvStream,
     ) -> Result<()> {
         let remote = link.conn.remote_id().to_string();
-        let frame = read_frame(&mut recv).await?;
+        let frame = read_frame_within(&mut recv, links::REQUEST).await?;
         let Some(req) = parse::<Request>(&frame)? else {
             // Data may follow that nobody here can use.
             let _ = recv.stop(0u32.into());

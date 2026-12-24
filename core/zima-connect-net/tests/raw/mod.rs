@@ -23,7 +23,7 @@ pub fn cfg(dir: &Path, name: &str) -> NodeConfig {
 }
 
 pub fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("zc-versions-{}-{name}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("zc-raw-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     d
 }

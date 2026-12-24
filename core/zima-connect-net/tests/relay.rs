@@ -17,6 +17,7 @@ fn cfg(dir: &std::path::Path, name: &str, hub: bool) -> NodeConfig {
 #[tokio::test(flavor = "multi_thread")]
 async fn own_relay_and_rename() {
     let tmp = std::env::temp_dir().join(format!("zc-relay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp); // left over from a process with the same number
     let mut c = iroh_relay::server::ServerConfig::default();
     c.relay = Some(iroh_relay::server::RelayConfig::new(([127, 0, 0, 1], 0)));
     let srv = iroh_relay::server::Server::spawn(c).await.unwrap();

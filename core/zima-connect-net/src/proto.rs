@@ -1,6 +1,9 @@
-use anyhow::{bail, Result};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::timeout;
 
 use crate::household::{AdminOp, SignedSnapshot};
 use crate::mailbox::{Entry, Item};
@@ -436,14 +439,31 @@ pub async fn write_introduced<W: AsyncWrite + Unpin, T: Serialize>(
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
+    read_frame_within(r, Duration::MAX).await
+}
+
+/// Give up when nothing (or almost nothing) comes for `pause`.
+pub async fn read_frame_within<R: AsyncRead + Unpin>(
+    r: &mut R,
+    pause: Duration,
+) -> Result<Vec<u8>> {
+    let slow = |_| anyhow!("the message did not arrive in time");
     let mut len = [0u8; 4];
-    r.read_exact(&mut len).await?;
+    timeout(pause, r.read_exact(&mut len))
+        .await
+        .map_err(slow)??;
     let len = u32::from_be_bytes(len);
     if len > MAX_MSG {
         bail!("message too large");
     }
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf).await?;
+    // Memory grows with what really arrives, not with what was announced.
+    let (mut buf, len) = (Vec::new(), len as usize);
+    while buf.len() < len {
+        let have = buf.len();
+        buf.resize(len.min(have + 64 * 1024), 0);
+        let part = r.read_exact(&mut buf[have..]);
+        timeout(pause, part).await.map_err(slow)??;
+    }
     Ok(buf)
 }
 
