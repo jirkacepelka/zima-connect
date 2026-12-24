@@ -340,6 +340,9 @@ pub fn set_settings(new: Settings, app: AppHandle, state: State<'_, SharedState>
         r.map_err(|e| e.to_string())?;
     }
     settings::save(&state.data_dir, &new).map_err(|e| format!("{e:#}"))?;
+    if new.allow_remote != prev.allow_remote {
+        state.remote.allow(new.allow_remote);
+    }
     if !new.localsend {
         state.localsend.show_for(std::time::Duration::ZERO);
     }

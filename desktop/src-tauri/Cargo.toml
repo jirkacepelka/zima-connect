@@ -37,6 +37,12 @@ zima-connect-net = { path = "../../core/zima-connect-net" }
 tauri-winrt-notification = "0.8"
 [target.'cfg(target_os = "linux")'.dependencies]
 notify-rust = "4"
+# Wayland: the system's own way to let an app move the pointer and type.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
+
+# A stand-in for the desktop portal.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "6", default-features = false, features = ["service", "default-rt"] }
 
 [features]
 default = ["custom-protocol"]

@@ -42,6 +42,7 @@ pub struct AppState {
     pub batteries: Mutex<HashMap<String, (u8, bool)>>,
     /// Texts and links waiting for the user.
     pub offers: Offers,
+    pub remote: crate::remote::Control,
 }
 
 impl AppState {
@@ -64,6 +65,7 @@ impl AppState {
     pub fn new(node: Node, localsend: LocalSend, quickshare: QuickShare, data_dir: PathBuf, settings: Settings) -> Self {
         Self {
             node,
+            remote: crate::remote::Control::new(&data_dir),
             localsend,
             quickshare,
             dav: Mutex::new(None),

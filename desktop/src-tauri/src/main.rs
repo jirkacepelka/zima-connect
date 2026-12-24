@@ -4,6 +4,8 @@
 mod commands;
 mod files;
 mod offers;
+#[cfg(target_os = "linux")]
+mod portal;
 mod remote;
 mod settings;
 mod state;
@@ -314,7 +316,7 @@ fn main() {
                         }
                         Event::Remote { input, .. } => {
                             if state.settings.lock().unwrap().allow_remote {
-                                remote::apply(&input);
+                                state.remote.apply(&input);
                             }
                         }
                         Event::Ring { from_name, .. } => {

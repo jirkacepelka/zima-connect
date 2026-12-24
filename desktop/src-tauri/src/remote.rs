@@ -35,9 +35,45 @@ fn media_key(action: &str) -> Option<Key> {
     })
 }
 
+/// The way to the pointer and keyboard of this computer.
+pub struct Control {
+    /// Only on Wayland, where the way of X11 reaches just the windows of older apps.
+    #[cfg(target_os = "linux")]
+    portal: Option<std::sync::Arc<crate::portal::Portal>>,
+}
+
+impl Control {
+    pub fn new(_data_dir: &std::path::Path) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            portal: std::env::var_os("WAYLAND_DISPLAY").map(|_| crate::portal::Portal::new(_data_dir.join("remote-control.token"))),
+        }
+    }
+
+    pub fn apply(&self, input: &RemoteInput) {
+        #[cfg(target_os = "linux")]
+        if self.portal.as_ref().is_some_and(|p| p.apply(input)) {
+            return;
+        }
+        apply(input);
+    }
+
+    /// The user turned remote control on or off here.
+    pub fn allow(&self, _on: bool) {
+        #[cfg(target_os = "linux")]
+        if let Some(p) = &self.portal {
+            if _on {
+                p.ask()
+            } else {
+                p.stop()
+            }
+        }
+    }
+}
+
 /// Carry out one remote command. Errors are ignored on purpose: a missing display or a
 /// permission the OS refuses must never take the app down.
-pub fn apply(input: &RemoteInput) {
+fn apply(input: &RemoteInput) {
     let Ok(mut e) = Enigo::new(&Settings::default()) else {
         return;
     };
