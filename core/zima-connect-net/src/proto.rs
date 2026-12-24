@@ -130,6 +130,8 @@ const FEATURES: &[&str] = &[
     "unknown_reply",
     // Any number of requests on one connection, from both sides.
     "keep",
+    // The server says when something changed ([`Request::Changed`]).
+    "push",
 ];
 
 /// What another device said about its version, see [`crate::Node::about`].
@@ -251,6 +253,8 @@ pub enum Request {
     Admin {
         op: AdminOp,
     },
+    /// Server to device: something changed or waits for you, come and look. Needs "push".
+    Changed,
     /// This device leaves the household (removes itself from the server).
     Leave,
     /// This device got a new name.

@@ -9,7 +9,7 @@ use iroh::{Endpoint, EndpointAddr};
 use serde_json::{json, Value};
 use zima_connect_net::{Node, NodeConfig, ALPN};
 
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+pub const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 pub fn cfg(dir: &Path, name: &str) -> NodeConfig {
     NodeConfig {

@@ -44,6 +44,16 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        AppModel.setVisible(true)
+    }
+
+    override fun onStop() {
+        AppModel.setVisible(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         Ringer.stop(this) // opening the app silences "find my phone"

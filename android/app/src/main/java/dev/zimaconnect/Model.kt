@@ -7,9 +7,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -212,6 +215,16 @@ object AppModel {
         } catch (e: Throwable) {
             startError = e.message ?: e.toString()
             ready.complete(false)
+        }
+    }
+
+    @Volatile private var visible = false
+
+    /** On the screen: changes arrive at once. In the background the battery comes first. */
+    fun setVisible(on: Boolean) {
+        visible = on
+        CoroutineScope(Dispatchers.IO).launch {
+            if (ready.await()) runCatching { Api.call("active", Api.args("accept" to visible)) }
         }
     }
 

@@ -56,7 +56,10 @@ pub const ALPN: &[u8] = b"zima-connect/1";
 const TICKET_PREFIX: &str = "zc1-";
 const JOIN_PREFIX: &str = "zch1-";
 const TICKET_TTL: Duration = Duration::from_secs(15 * 60);
+/// How often to ask a server that does not announce changes (up to 0.5.5) or cannot be reached.
 const SYNC_EVERY: Duration = Duration::from_secs(45);
+/// How often to ask although the server announces changes, just to be sure.
+const SYNC_ANYWAY: Duration = Duration::from_secs(10 * 60);
 
 fn ctx<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> Result<T> {
     r.map_err(|e| anyhow!("{e}"))
@@ -359,6 +362,10 @@ struct Inner {
     /// Queued items that could not be taken over yet.
     backoff: Mutex<Backoff>,
     links: Links,
+    /// The server announced a change, or this device joined one: ask now.
+    wake: tokio::sync::Notify,
+    /// Household version the devices were told about (server).
+    announced: std::sync::atomic::AtomicU64,
     /// What the other devices can do, as they last said (see [`Node::about`]).
     abouts: Mutex<HashMap<String, About>>,
     /// Damaged files found at the start (see [`Node::problems`]).
@@ -439,6 +446,7 @@ impl Node {
         };
 
         let name = cfg.device_name.clone();
+        let version = hub.as_ref().map(|h| h.version()).unwrap_or(0);
         let (events, _) = broadcast::channel(events::QUEUE);
         let node = Node {
             inner: Arc::new(Inner {
@@ -457,6 +465,8 @@ impl Node {
                 relay_applied: Mutex::new(None),
                 backoff: Mutex::new(Backoff::default()),
                 links: Links::default(),
+                wake: tokio::sync::Notify::new(),
+                announced: std::sync::atomic::AtomicU64::new(version),
                 abouts: Mutex::new(HashMap::new()),
                 problems,
             }),
@@ -517,6 +527,7 @@ impl Node {
         *self.inner.name.lock().unwrap() = n.clone();
         if let Some(hub) = &self.inner.hub {
             let _ = hub.rename_device(&self.id().to_string(), &n);
+            self.announce_changes();
             return Ok(());
         }
         let hub = self
@@ -651,6 +662,7 @@ impl Node {
         let name = m.snapshot.household.clone();
         *self.inner.membership.lock().unwrap() = Some(m);
         let _ = self.inner.events.send(Event::Joined { household: name });
+        self.inner.wake.notify_one();
         self.household_info().ok_or_else(|| anyhow!("join failed"))
     }
 
@@ -672,7 +684,10 @@ impl Node {
 
     /// Forget the household on this device only (does not tell the server).
     pub fn leave_household(&self) {
-        *self.inner.membership.lock().unwrap() = None;
+        let left = self.inner.membership.lock().unwrap().take();
+        if let Some(m) = left {
+            self.inner.links.close(&m.hub.id);
+        }
         if let Err(e) = safefile::remove(&self.inner.cfg.data_dir.join("household.json")) {
             tracing::error!("{e:#}");
         }
@@ -871,6 +886,7 @@ impl Node {
             hub.apply(op)?
         };
         self.refresh_relay();
+        self.announce_changes();
         match outcome {
             Outcome::Invite(secret) => Ok(Some(self.wrap_join_code(&secret))),
             Outcome::Created(id) => Ok(Some(id)),
@@ -1785,9 +1801,61 @@ impl Node {
                         tracing::debug!("inbox pull failed: {e:#}");
                     }
                 }
-                tokio::time::sleep(SYNC_EVERY).await;
+                // Over an open connection the server announces changes. Losing it is one too:
+                // look at once whether the server is there again.
+                match node.announcing_server() {
+                    Some(link) => tokio::select! {
+                        () = tokio::time::sleep(SYNC_ANYWAY) => {}
+                        () = node.inner.wake.notified() => {}
+                        _ = link.conn.closed() => tokio::time::sleep(Duration::from_secs(2)).await,
+                    },
+                    None => tokio::select! {
+                        () = tokio::time::sleep(SYNC_EVERY) => {}
+                        () = node.inner.wake.notified() => {}
+                    },
+                }
             }
         });
+    }
+
+    /// The connection over which the server of this household announces changes.
+    fn announcing_server(&self) -> Option<Arc<Link>> {
+        let hub = self.hub_addr().ok()?.id;
+        let can = self.inner.links.is_active() && self.about(&hub.to_string())?.can("push");
+        can.then(|| self.inner.links.live(&hub)).flatten()
+    }
+
+    /// Server: tell the connected devices when the household changed since the last time.
+    fn announce_changes(&self) {
+        let Some(hub) = &self.inner.hub else { return };
+        let v = hub.version();
+        let order = std::sync::atomic::Ordering::SeqCst;
+        if self.inner.announced.swap(v, order) != v {
+            self.announce(self.inner.links.all());
+        }
+    }
+
+    fn announce(&self, links: Vec<Arc<Link>>) {
+        for link in links {
+            let id = link.conn.remote_id().to_string();
+            if self.about(&id).is_some_and(|a| a.can("push")) {
+                let node = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = node.ask(&link, Request::Changed).await {
+                        tracing::debug!("could not announce a change: {e:#}");
+                    }
+                });
+            }
+        }
+    }
+
+    /// `false` while the app is in the background on battery: no connection is kept open just in
+    /// case, and the server is asked every 45 s instead.
+    pub fn set_active(&self, active: bool) {
+        self.inner.links.set_active(active);
+        if active {
+            self.inner.wake.notify_one();
+        }
     }
 
     async fn handle_incoming(&self, incoming: iroh::endpoint::Incoming) -> Result<()> {
@@ -1841,7 +1909,19 @@ impl Node {
             | Request::Rename { .. }
             | Request::Color { .. }
             | Request::Sync { .. }
-            | Request::Admin { .. } => self.handle_hub_request(&req, &remote),
+            | Request::Admin { .. } => {
+                let r = self.handle_hub_request(&req, &remote);
+                self.announce_changes();
+                r
+            }
+            Request::Changed => {
+                if self.hub_addr().is_ok_and(|h| h.id == link.conn.remote_id()) {
+                    self.inner.wake.notify_one();
+                    Response::Ok
+                } else {
+                    Response::refuse(Code::NotAllowed, "you are not the server of this device")
+                }
+            }
             Request::Pair {
                 secret,
                 name,
@@ -1946,6 +2026,9 @@ impl Node {
                     }
                 }
                 mb.commit(&entry)?;
+                if let Ok(id) = to.parse() {
+                    self.announce(self.inner.links.live(&id).into_iter().collect());
+                }
                 (Response::Queued, None)
             }
             Request::Inbox => (

@@ -162,6 +162,10 @@ impl HubCore {
         }
     }
 
+    pub fn version(&self) -> u64 {
+        self.data.lock().unwrap().version
+    }
+
     /// Current household data (policy lookups).
     pub fn snapshot(&self) -> Snapshot {
         let d = self.data.lock().unwrap();

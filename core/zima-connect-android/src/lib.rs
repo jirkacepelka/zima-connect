@@ -125,6 +125,7 @@ async fn dispatch(method: &str, args_json: &str) -> anyhow::Result<Value> {
         .await?;
         let id = n.id().to_string();
         let problems = n.problems();
+        n.set_active(false); // until the app is on the screen
         let _ = EVENTS.set(Mutex::new(n.subscribe()));
         let _ = NODE.set(n);
         return Ok(json!({ "id": id, "problems": problems }));
@@ -299,6 +300,11 @@ async fn dispatch(method: &str, args_json: &str) -> anyhow::Result<Value> {
             .to_string_lossy()),
         "shelf_delete" => {
             n.shelf_delete(&a.id).await?;
+            Value::Null
+        }
+        // Is the app on the screen? Then the server may announce changes over an open connection.
+        "active" => {
+            n.set_active(a.accept);
             Value::Null
         }
         "pull_inbox" => json!(n.pull_inbox().await?),

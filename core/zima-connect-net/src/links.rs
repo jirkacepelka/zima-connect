@@ -27,6 +27,8 @@ const FRESH: Duration = Duration::from_secs(10);
 const CHECK: Duration = Duration::from_secs(3);
 /// The side that made the connection closes it after this long without a request.
 const IDLE: Duration = Duration::from_secs(120);
+/// The same while the app is in the background on battery.
+const IDLE_BACKGROUND: Duration = Duration::from_secs(5);
 /// How often devices are checked while somebody looks at them.
 const WATCH_EVERY: Duration = Duration::from_secs(5);
 
@@ -100,9 +102,26 @@ pub(crate) struct Links {
     open: Mutex<HashMap<EndpointId, Vec<Arc<Link>>>>,
     gates: Mutex<HashMap<EndpointId, Gate>>,
     watch: Mutex<Watch>,
+    background: AtomicBool,
 }
 
 impl Links {
+    pub fn is_active(&self) -> bool {
+        !self.background.load(Ordering::SeqCst)
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.background.store(!active, Ordering::SeqCst);
+    }
+
+    /// The newest working connection to each device.
+    pub fn all(&self) -> Vec<Arc<Link>> {
+        let g = self.open.lock().unwrap();
+        g.values()
+            .filter_map(|v| v.iter().rev().find(|l| l.alive()).cloned())
+            .collect()
+    }
+
     /// The newest working connection to a device.
     pub fn live(&self, id: &EndpointId) -> Option<Arc<Link>> {
         let g = self.open.lock().unwrap();
@@ -155,12 +174,19 @@ impl Node {
         }
         let (node, link) = (self.clone(), link.clone());
         tokio::spawn(async move {
-            while tokio::time::timeout(IDLE / 4, link.conn.closed())
+            while tokio::time::timeout(IDLE_BACKGROUND, link.conn.closed())
                 .await
                 .is_err()
             {
-                let idle = link.busy.load(Ordering::SeqCst) == 0 && link.silent() > IDLE;
-                if link.dialed && idle {
+                let most = match node.inner.links.is_active() {
+                    true => IDLE,
+                    false => IDLE_BACKGROUND,
+                };
+                let idle = link.busy.load(Ordering::SeqCst) == 0 && link.silent() > most;
+                let announces = node
+                    .announcing_server()
+                    .is_some_and(|l| Arc::ptr_eq(&l, &link));
+                if link.dialed && idle && !announces {
                     link.conn.close(0u32.into(), b"idle");
                 }
             }
@@ -240,6 +266,12 @@ impl Node {
             self.keep(&link);
         }
         Ok((resp, recv, busy))
+    }
+
+    /// Ask over this connection or not at all.
+    pub(crate) async fn ask(&self, link: &Arc<Link>, req: Request) -> Result<Response> {
+        let _busy = link.busy();
+        Ok(self.converse(link, &req, None).await?.0)
     }
 
     async fn converse(
