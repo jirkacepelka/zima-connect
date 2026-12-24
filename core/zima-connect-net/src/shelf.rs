@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::proto::{Code, Refused};
 use crate::safefile;
 
 pub const MAX_FILE: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB per file
@@ -164,10 +165,13 @@ impl Shelf {
         audience: Audience,
     ) -> Result<ShelfItem> {
         if size > MAX_FILE {
-            bail!("file too large for the shelf (limit 4 GB)");
+            bail!(Refused::new(
+                Code::Full,
+                "file too large for the shelf (limit 4 GB)"
+            ));
         }
         if self.total_bytes() + size > MAX_TOTAL {
-            bail!("the shelf on the server is full");
+            bail!(Refused::new(Code::Full, "the shelf on the server is full"));
         }
         Ok(ShelfItem {
             id: rand_id(),

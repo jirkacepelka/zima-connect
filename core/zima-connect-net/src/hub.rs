@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::household::{
     pick_hue, AdminOp, Device, RelaySetting, Role, Rule, SignedSnapshot, Snapshot, User,
 };
+use crate::proto::{Code, Refused};
 use crate::safefile;
 
 const INVITE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -245,12 +246,20 @@ impl HubCore {
     ) -> Result<String> {
         let d = self.data.lock().unwrap();
         let snap = self.snapshot_of(&d);
-        let f = snap
-            .device(from)
-            .ok_or_else(|| anyhow!("device is not part of this household"))?;
-        let t = snap.device(to).ok_or_else(|| anyhow!("unknown device"))?;
+        let f = snap.device(from).ok_or_else(|| {
+            anyhow!(Refused::new(
+                Code::NotMember,
+                "device is not part of this household"
+            ))
+        })?;
+        let t = snap
+            .device(to)
+            .ok_or_else(|| anyhow!(Refused::new(Code::NotFound, "unknown device")))?;
         if !snap.allowed(&f.user_id, &t.user_id, cap) {
-            bail!("not allowed by your household policy");
+            bail!(Refused::new(
+                Code::NotAllowed,
+                "not allowed by your household policy"
+            ));
         }
         Ok(f.name.clone())
     }
@@ -269,10 +278,10 @@ impl HubCore {
             .invites
             .get(secret)
             .cloned()
-            .ok_or_else(|| anyhow!("invalid or expired invite"))?;
+            .ok_or_else(|| anyhow!(Refused::new(Code::BadCode, "invalid or expired invite")))?;
         if invite.expires <= now() {
             d.invites.remove(secret);
-            bail!("invalid or expired invite");
+            bail!(Refused::new(Code::BadCode, "invalid or expired invite"));
         }
         let user_id = match invite.target {
             InviteTarget::Existing { user_id } => {
@@ -317,7 +326,10 @@ impl HubCore {
     pub fn sync(&self, device_id: &str, have: u64) -> Result<Option<SignedSnapshot>> {
         let d = self.data.lock().unwrap();
         if !d.devices.iter().any(|x| x.id == device_id) {
-            bail!("device is not part of this household");
+            bail!(Refused::new(
+                Code::NotMember,
+                "device is not part of this household"
+            ));
         }
         if d.version <= have {
             return Ok(None);
@@ -351,7 +363,7 @@ impl HubCore {
             .find(|x| x.id == device_id)
             .map(|x| x.user_id.clone())
         else {
-            bail!("not part of this household")
+            bail!(Refused::new(Code::NotMember, "not part of this household"))
         };
         if let Some(u) = d.users.iter_mut().find(|u| u.id == user_id) {
             u.hue = Some(hue);
@@ -369,7 +381,7 @@ impl HubCore {
         }
         let mut d = self.data.lock().unwrap();
         let Some(x) = d.devices.iter_mut().find(|x| x.id == device_id) else {
-            bail!("not part of this household")
+            bail!(Refused::new(Code::NotMember, "not part of this household"))
         };
         if x.name != n {
             x.name = n;
@@ -401,7 +413,7 @@ impl HubCore {
                 let target = match user_id {
                     Some(u) => {
                         if !d.users.iter().any(|x| &x.id == u) {
-                            bail!("unknown person");
+                            bail!(Refused::new(Code::NotFound, "unknown person"));
                         }
                         InviteTarget::Existing { user_id: u.clone() }
                     }
@@ -456,7 +468,7 @@ impl HubCore {
                     .find(|x| &x.id == id)
                     .map(|x| x.user_id.clone());
                 let Some(uid) = owner_dev else {
-                    bail!("unknown device")
+                    bail!(Refused::new(Code::NotFound, "unknown device"))
                 };
                 let owner_devices = d.devices.iter().filter(|x| x.user_id == uid).count();
                 let is_owner = d.users.iter().any(|u| u.id == uid && u.role == Role::Owner);
@@ -468,7 +480,7 @@ impl HubCore {
             }
             AdminOp::RemoveUser { id } => {
                 let Some(u) = d.users.iter().find(|u| &u.id == id) else {
-                    bail!("unknown person")
+                    bail!(Refused::new(Code::NotFound, "unknown person"))
                 };
                 if u.role == Role::Owner && !admin {
                     bail!("only the server administrator can remove a manager");
@@ -505,7 +517,7 @@ impl HubCore {
             }
             AdminOp::SetRole { id, owner } => {
                 let Some(u) = d.users.iter_mut().find(|u| &u.id == id) else {
-                    bail!("unknown person")
+                    bail!(Refused::new(Code::NotFound, "unknown person"))
                 };
                 u.role = if *owner { Role::Owner } else { Role::Member };
                 Outcome::Changed
@@ -521,7 +533,7 @@ impl HubCore {
                     bail!("name cannot be empty");
                 }
                 let Some(u) = d.users.iter_mut().find(|u| &u.id == id) else {
-                    bail!("unknown person")
+                    bail!(Refused::new(Code::NotFound, "unknown person"))
                 };
                 u.name = n.to_string();
                 Outcome::Changed
@@ -531,7 +543,7 @@ impl HubCore {
                     bail!("colour out of range");
                 }
                 let Some(u) = d.users.iter_mut().find(|u| &u.id == id) else {
-                    bail!("unknown person")
+                    bail!(Refused::new(Code::NotFound, "unknown person"))
                 };
                 u.hue = Some(*hue);
                 Outcome::Changed
@@ -542,7 +554,7 @@ impl HubCore {
                     bail!("name cannot be empty");
                 }
                 let Some(x) = d.devices.iter_mut().find(|x| &x.id == id) else {
-                    bail!("unknown device")
+                    bail!(Refused::new(Code::NotFound, "unknown device"))
                 };
                 x.name = n.chars().take(40).collect();
                 Outcome::Changed
@@ -560,7 +572,7 @@ impl HubCore {
     fn check_users(&self, d: &HubData, ids: &[&String]) -> Result<()> {
         for id in ids {
             if !d.users.iter().any(|u| &u.id == *id) {
-                bail!("unknown person");
+                bail!(Refused::new(Code::NotFound, "unknown person"));
             }
         }
         Ok(())

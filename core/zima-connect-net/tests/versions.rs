@@ -1,112 +1,12 @@
 //! Devices with different versions of the app: an unknown request gets an answer, and each side
-//! learns what the other one can do. The "other version" here is a bare endpoint that speaks
-//! exactly the JSON written in the test.
-use std::path::{Path, PathBuf};
+//! learns what the other one can do.
+mod raw;
+
 use std::time::Duration;
 
-use base64::Engine;
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr};
-use serde_json::{json, Value};
-use zima_connect_net::{Event, Node, NodeConfig, ALPN};
-
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-
-fn cfg(dir: &Path, name: &str) -> NodeConfig {
-    NodeConfig {
-        data_dir: dir.join(name).join("data"),
-        download_dir: dir.join(name).join("dl"),
-        device_name: name.into(),
-        platform: "test".into(),
-        internet: false,
-        hub: None,
-    }
-}
-
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("zc-versions-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
-}
-
-async fn endpoint() -> Endpoint {
-    Endpoint::builder(presets::Minimal)
-        .relay_mode(iroh::RelayMode::Disabled)
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await
-        .unwrap()
-}
-
-async fn write(s: &mut SendStream, v: &Value) {
-    let data = serde_json::to_vec(v).unwrap();
-    let len = (data.len() as u32).to_be_bytes();
-    s.write_all(&len).await.unwrap();
-    s.write_all(&data).await.unwrap();
-}
-
-async fn read(r: &mut RecvStream) -> Option<Value> {
-    let mut len = [0u8; 4];
-    r.read_exact(&mut len).await.ok()?;
-    let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
-    r.read_exact(&mut buf).await.ok()?;
-    serde_json::from_slice(&buf).ok()
-}
-
-/// One request the way every version sends it; `None` when the other side just hangs up.
-async fn ask(ep: &Endpoint, to: &EndpointAddr, req: Value) -> Option<Value> {
-    let conn = ep.connect(to.clone(), ALPN).await.unwrap();
-    let (mut s, mut r) = conn.open_bi().await.unwrap();
-    write(&mut s, &req).await;
-    s.finish().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), read(&mut r))
-        .await
-        .expect("no answer in time")
-}
-
-/// (address, secret) of a pairing code.
-fn open_ticket(ticket: &str) -> (EndpointAddr, String) {
-    let raw = B64.decode(ticket.strip_prefix("zc1-").unwrap()).unwrap();
-    let v: Value = serde_json::from_slice(&raw).unwrap();
-    (
-        serde_json::from_value(v["addr"].clone()).unwrap(),
-        v["secret"].as_str().unwrap().into(),
-    )
-}
-
-fn ticket_for(ep: &Endpoint) -> String {
-    let t = json!({ "addr": ep.addr(), "secret": "s" });
-    format!("zc1-{}", B64.encode(t.to_string()))
-}
-
-/// Pair a bare endpoint with the node; returns the node's address and its answer.
-async fn pair(ep: &Endpoint, node: &Node, extra: Value) -> (EndpointAddr, Value) {
-    let (addr, secret) = open_ticket(&node.pairing_ticket().await.unwrap());
-    let mut req = json!({ "t": "pair", "secret": secret, "name": "raw", "platform": "test" });
-    for (k, v) in extra.as_object().unwrap() {
-        req[k] = v.clone();
-    }
-    let answer = ask(ep, &addr, req).await.expect("pairing answered");
-    assert_eq!(answer["t"], "pair_ok");
-    (addr, answer)
-}
-
-/// Accept one request.
-async fn accept(ep: &Endpoint) -> (Connection, SendStream, RecvStream, Value) {
-    let conn = ep.accept().await.unwrap().await.unwrap();
-    let (s, mut r) = conn.accept_bi().await.unwrap();
-    let req = read(&mut r).await.unwrap();
-    (conn, s, r, req)
-}
-
-/// Answer one request and wait until the other side has read it.
-async fn answer(ep: &Endpoint, reply: Value) -> Value {
-    let (conn, mut s, _r, req) = accept(ep).await;
-    write(&mut s, &reply).await;
-    s.finish().unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-    req
-}
+use raw::*;
+use serde_json::json;
+use zima_connect_net::{Event, Node, ALPN};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_request_gets_an_answer() {

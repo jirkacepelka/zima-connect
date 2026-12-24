@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::proto::{Code, Refused};
 use crate::safefile;
 
 /// What kind of item it is. The server sees this (for policy and quotas), not the content.
@@ -167,7 +168,10 @@ impl Mailbox {
         if item.is_file() {
             let size = &item.size;
             if *size > MAX_FILE {
-                bail!("file too large for the server queue (limit 1 GB)");
+                bail!(Refused::new(
+                    Code::Full,
+                    "file too large for the server queue (limit 1 GB)"
+                ));
             }
             let waiting: u64 = self
                 .for_device(to)
@@ -175,7 +179,10 @@ impl Mailbox {
                 .map(|e| if e.item.is_file() { e.item.size } else { 0 })
                 .sum();
             if waiting + size > MAX_PER_DEVICE {
-                bail!("the device's queue on the server is full");
+                bail!(Refused::new(
+                    Code::Full,
+                    "the device's queue on the server is full"
+                ));
             }
         }
         let entry = Entry {

@@ -43,7 +43,7 @@ pub use household::{AdminOp, Cap, Device, Role, Rule, SignedSnapshot, Snapshot, 
 use hub::{HubCore, Outcome};
 use mailbox::{Item, Kind, Mailbox, Payload};
 use proto::{parse, read_frame, write_introduced, write_msg, Request, Response};
-pub use proto::{About, FilesOp, PhoneOp, RemoteInput, ScreenOp, SmsOp};
+pub use proto::{About, Code, FilesOp, PhoneOp, Refused, RemoteInput, ScreenOp, SmsOp};
 pub use shelf::{Audience, ShelfItem};
 pub use store::Peer;
 use store::Store;
@@ -515,10 +515,9 @@ impl Node {
             .as_ref()
             .map(|m| m.hub.clone());
         if let Some(hub) = hub {
-            match self.request(hub, Request::Rename { name: n }, None).await? {
-                Response::Snapshot { snapshot } => self.apply_snapshot(snapshot)?,
-                Response::Err { message } => bail!("{message}"),
-                _ => {}
+            let answer = self.request(hub, Request::Rename { name: n }, None).await?;
+            if let Response::Snapshot { snapshot } = answer {
+                self.apply_snapshot(snapshot)?;
             }
         }
         Ok(())
@@ -536,10 +535,9 @@ impl Node {
         let Some(hub) = hub else {
             bail!("not joined");
         };
-        match self.request(hub, Request::Color { hue }, None).await? {
-            Response::Snapshot { snapshot } => self.apply_snapshot(snapshot)?,
-            Response::Err { message } => bail!("{message}"),
-            _ => {}
+        let answer = self.request(hub, Request::Color { hue }, None).await?;
+        if let Response::Snapshot { snapshot } = answer {
+            self.apply_snapshot(snapshot)?;
         }
         Ok(())
     }
@@ -626,7 +624,6 @@ impl Node {
             .await?;
         let signed = match resp {
             Response::Joined { snapshot } => snapshot,
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         };
         let snapshot = signed.open(&hub_id)?;
@@ -698,18 +695,24 @@ impl Node {
             let m = g.as_ref().ok_or_else(|| anyhow!("not joined"))?;
             (m.hub.clone(), m.snapshot.version)
         };
-        match self.request(hub, Request::Sync { have }, None).await? {
+        let answer = self.request(hub, Request::Sync { have }, None).await;
+        if let Some(r) = answer
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<Refused>())
+        {
+            // Servers up to 0.5.5 send no code, only the sentence.
+            let old = r.code == Code::Other && r.message.contains("not part of this household");
+            if old || r.code == Code::NotMember {
+                self.leave_household();
+            }
+        }
+        match answer? {
             Response::Snapshot { snapshot } => {
                 self.apply_snapshot(snapshot)?;
                 Ok(true)
             }
             Response::NotModified => Ok(false),
-            Response::Err { message } => {
-                if message.contains("not part of this household") {
-                    self.leave_household();
-                }
-                bail!("{message}")
-            }
             _ => bail!("unexpected response"),
         }
     }
@@ -753,7 +756,6 @@ impl Node {
             }
             Response::InviteCode { code } => Ok(Some(code)),
             Response::Created { id } => Ok(Some(id)),
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -821,10 +823,13 @@ impl Node {
         let id: EndpointId = device_id.parse().ok()?;
         let start = Instant::now();
         // Any reply (even "not paired", the hub is no member) proves the device is online.
-        self.request(EndpointAddr::from(id), Request::Ping, None)
+        match self
+            .request(EndpointAddr::from(id), Request::Ping, None)
             .await
-            .ok()
-            .map(|_| start.elapsed().as_millis() as u64)
+        {
+            Err(e) if e.downcast_ref::<Refused>().is_none() => None,
+            _ => Some(start.elapsed().as_millis() as u64),
+        }
     }
 
     /// Server dashboard: (items waiting, bytes of files waiting) in the offline queue.
@@ -957,7 +962,7 @@ impl Node {
     }
 
     /// Decide whether `remote` may use `cap` on this device.
-    async fn authorize(&self, remote: &str, cap: Option<Cap>) -> std::result::Result<Who, String> {
+    async fn authorize(&self, remote: &str, cap: Option<Cap>) -> std::result::Result<Who, Refused> {
         let direct = self.inner.store.lock().unwrap().get(remote);
         let refusal = match direct {
             Some(p) if cap.is_none_or(|c| p.may(c)) => {
@@ -967,11 +972,14 @@ impl Node {
                 })
             }
             // The household may still allow it.
-            Some(_) => format!(
-                "{} does not allow this. It can be turned on there, on the page of this device",
-                self.device_name()
+            Some(_) => Refused::new(
+                Code::NotAllowed,
+                format!(
+                    "{} does not allow this. It can be turned on there, on the page of this device",
+                    self.device_name()
+                ),
             ),
-            None => "not paired".to_string(),
+            None => Refused::new(Code::NotPaired, "not paired"),
         };
         for attempt in 0..2 {
             let r = self.check_household(remote, cap);
@@ -984,19 +992,22 @@ impl Node {
             // Unknown or denied: our copy may be stale (new device / policy change).
             let _ = self.sync().await;
         }
-        Err("not paired".into())
+        Err(Refused::new(Code::NotPaired, "not paired"))
     }
 
     fn check_household(
         &self,
         remote: &str,
         cap: Option<Cap>,
-    ) -> Option<std::result::Result<Who, String>> {
+    ) -> Option<std::result::Result<Who, Refused>> {
         let g = self.inner.membership.lock().unwrap();
         let s = &g.as_ref()?.snapshot;
         let dev = s.device(remote)?;
         let Some(me) = s.device(&self.id().to_string()) else {
-            return Some(Err("this device is no longer in the household".into()));
+            return Some(Err(Refused::new(
+                Code::NotAllowed,
+                "this device is no longer in the household",
+            )));
         };
         if let Some(cap) = cap {
             if !s.allowed(&dev.user_id, &me.user_id, cap) {
@@ -1004,7 +1015,10 @@ impl Node {
                     .user(&me.user_id)
                     .map(|u| u.name.clone())
                     .unwrap_or_default();
-                return Some(Err(format!("{owner}'s policy does not allow this")));
+                return Some(Err(Refused::new(
+                    Code::NotAllowed,
+                    format!("{owner}'s policy does not allow this"),
+                )));
             }
         }
         Some(Ok(Who {
@@ -1082,7 +1096,12 @@ impl Node {
             name: self.device_name(),
             platform: self.inner.cfg.platform.clone(),
         };
-        match self.request(t.addr, req, None).await? {
+        let answer = self.request(t.addr, req, None).await;
+        let answer = answer.map_err(|e| match e.downcast::<Refused>() {
+            Ok(r) => Refused::new(r.code, format!("pairing refused: {}", r.message)).into(),
+            Err(e) => e,
+        });
+        match answer? {
             Response::PairOk { name, platform } => {
                 let peer = Peer {
                     id: id.to_string(),
@@ -1094,7 +1113,6 @@ impl Node {
                 let _ = self.inner.events.send(Event::Paired { peer: peer.clone() });
                 Ok(peer)
             }
-            Response::Err { message } => bail!("pairing refused: {message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -1174,7 +1192,6 @@ impl Node {
         {
             Response::Json { value } => Ok(value),
             Response::Ok => Ok(serde_json::Value::Null),
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -1220,7 +1237,6 @@ impl Node {
         {
             Response::Json { value } => Ok(value),
             Response::Ok => Ok(serde_json::Value::Null),
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -1233,7 +1249,6 @@ impl Node {
         {
             Response::Json { value } => Ok(value),
             Response::Ok => Ok(serde_json::Value::Null),
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -1251,7 +1266,6 @@ impl Node {
         {
             Response::Json { value } => Ok(value),
             Response::Ok => Ok(serde_json::Value::Null),
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -1430,7 +1444,6 @@ impl Node {
         };
         match self.request(hub, req, body).await {
             Ok(Response::Queued) => Ok(Delivery::Queued),
-            Ok(Response::Err { message }) => bail!("{message}"),
             Ok(_) => bail!("unexpected response"),
             Err(e) if e.downcast_ref::<Unreachable>().is_some() => {
                 bail!("device and server are both unreachable")
@@ -1464,7 +1477,6 @@ impl Node {
             .await?
         {
             Response::ShelfItem { item } => Ok(item),
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -1476,7 +1488,6 @@ impl Node {
             .await?
         {
             Response::Shelf { items } => Ok(items),
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -1502,7 +1513,6 @@ impl Node {
         ctx(send.finish())?;
         let item = match self.read_answer(&conn, &mut recv).await? {
             Response::ShelfItem { item } => item,
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         };
         let path = unique_path(dir, &item.name).await;
@@ -1529,7 +1539,6 @@ impl Node {
             .await?
         {
             Response::Ok => Ok(()),
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -1562,7 +1571,6 @@ impl Node {
         };
         let entries = match self.request(hub.clone(), Request::Inbox, None).await? {
             Response::Inbox { entries } => entries,
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         };
         self.inner
@@ -1600,7 +1608,6 @@ impl Node {
         ctx(send.finish())?;
         let entry = match self.read_answer(&conn, &mut recv).await? {
             Response::Entry { entry } => entry,
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         };
         let result = self.open_entry(&entry, &mut recv).await;
@@ -1739,7 +1746,6 @@ impl Node {
     fn expect_ok(&self, r: Response) -> Result<()> {
         match r {
             Response::Ok => Ok(()),
-            Response::Err { message } => bail!("{message}"),
             _ => bail!("unexpected response"),
         }
     }
@@ -1845,9 +1851,10 @@ impl Node {
         let Some(resp) = parse(&frame)? else {
             bail!("the other device has a newer version of Zima Connect. Update this one")
         };
-        if !matches!(resp, Response::Err { .. }) {
-            self.learn(&id, About::of(&frame));
+        if let Response::Err { message, code } = resp {
+            return Err(Refused { code, message }.into());
         }
+        self.learn(&id, About::of(&frame));
         Ok(resp)
     }
 
@@ -1895,7 +1902,7 @@ impl Node {
                 "{} does not know this request. It needs a newer version of Zima Connect",
                 self.device_name()
             );
-            write_msg(&mut send, &Response::Err { message }).await?;
+            write_msg(&mut send, &Response::refuse(Code::UnknownRequest, message)).await?;
             ctx(send.finish())?;
             let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
             return Ok(());
@@ -1955,15 +1962,14 @@ impl Node {
                         }
                         Err(e) => {
                             tracing::error!("{e:#}");
-                            Response::Err {
-                                message: "the other device could not save the pairing".into(),
-                            }
+                            Response::refuse(
+                                Code::Other,
+                                "the other device could not save the pairing",
+                            )
                         }
                     }
                 } else {
-                    Response::Err {
-                        message: "invalid or expired pairing code".into(),
-                    }
+                    Response::refuse(Code::BadCode, "invalid or expired pairing code")
                 }
             }
             _ => self.handle_device_request(&req, &mut recv, &remote).await?,
@@ -1992,13 +1998,14 @@ impl Node {
     ) -> Result<(Response, Option<PathBuf>)> {
         let (Some(hub), Some(mb)) = (self.inner.hub.as_ref(), self.inner.mailbox.as_ref()) else {
             return Ok((
-                Response::Err {
-                    message: "this device is not a household server".into(),
-                },
+                Response::refuse(
+                    Code::UnknownRequest,
+                    "this device is not a household server",
+                ),
                 None,
             ));
         };
-        let err = |m: String| (Response::Err { message: m }, None);
+        let err = |code, m: &str| (Response::refuse(code, m), None);
         Ok(match req {
             Request::Deposit { to, item } => {
                 let cap = match item.kind {
@@ -2008,11 +2015,11 @@ impl Node {
                 };
                 let from_name = match hub.check_deposit(remote, to, cap) {
                     Ok(n) => n,
-                    Err(e) => return Ok(err(format!("{e}"))),
+                    Err(e) => return Ok((Response::failed(e), None)),
                 };
                 let entry = match mb.reserve(to, remote, &from_name, item.clone()) {
                     Ok(e) => e,
-                    Err(e) => return Ok(err(format!("{e}"))),
+                    Err(e) => return Ok((Response::failed(e), None)),
                 };
                 if entry.item.is_file() {
                     // Sealed bytes: the server stores what it cannot read.
@@ -2024,7 +2031,7 @@ impl Node {
                     f.sync_all().await?;
                     if n != size {
                         let _ = tokio::fs::remove_file(&path).await;
-                        return Ok(err("incomplete file".into()));
+                        return Ok(err(Code::Other, "incomplete file"));
                     }
                 }
                 mb.commit(&entry)?;
@@ -2041,7 +2048,7 @@ impl Node {
                     let data = entry.item.is_file().then(|| mb.data_path(&entry.id));
                     (Response::Entry { entry }, data)
                 }
-                None => err("item not found".into()),
+                None => err(Code::NotFound, "item not found"),
             },
             Request::Ack { id } => {
                 if mb.get(id, remote).is_some() {
@@ -2049,7 +2056,7 @@ impl Node {
                 }
                 (Response::Ok, None)
             }
-            _ => err("unexpected request".into()),
+            _ => err(Code::UnknownRequest, "unexpected request"),
         })
     }
 
@@ -2061,22 +2068,23 @@ impl Node {
     ) -> Result<(Response, Option<PathBuf>)> {
         let (Some(hub), Some(shelf)) = (self.inner.hub.as_ref(), self.inner.shelf.as_ref()) else {
             return Ok((
-                Response::Err {
-                    message: "this device is not a household server".into(),
-                },
+                Response::refuse(
+                    Code::UnknownRequest,
+                    "this device is not a household server",
+                ),
                 None,
             ));
         };
-        let err = |m: String| (Response::Err { message: m }, None);
+        let err = |code, m: &str| (Response::refuse(code, m), None);
         let snap = hub.snapshot();
         let Some(me) = snap.device(remote) else {
-            return Ok(err("device is not part of this household".into()));
+            return Ok(err(Code::NotMember, "device is not part of this household"));
         };
         let my_user = me.user_id.clone();
         Ok(match req {
             Request::ShelfPut { name, size, .. } => {
                 let Some(user) = snap.user(&my_user) else {
-                    return Ok(err("unknown person".into()));
+                    return Ok(err(Code::NotFound, "unknown person"));
                 };
                 let item = match shelf.reserve(
                     name,
@@ -2087,7 +2095,7 @@ impl Node {
                     shelf::Audience::default(),
                 ) {
                     Ok(i) => i,
-                    Err(e) => return Ok(err(format!("{e}"))),
+                    Err(e) => return Ok((Response::failed(e), None)),
                 };
                 let path = shelf.data_path(&item.id);
                 let mut f = tokio::fs::File::create(&path).await?;
@@ -2096,7 +2104,7 @@ impl Node {
                 f.sync_all().await?;
                 if n != *size {
                     let _ = tokio::fs::remove_file(&path).await;
-                    return Ok(err("incomplete file".into()));
+                    return Ok(err(Code::Other, "incomplete file"));
                 }
                 shelf.commit(&item)?;
                 (Response::ShelfItem { item }, None)
@@ -2119,28 +2127,27 @@ impl Node {
                     let p = shelf.data_path(&item.id);
                     (Response::ShelfItem { item }, Some(p))
                 }
-                _ => err("not on the shelf".into()),
+                _ => err(Code::NotFound, "not on the shelf"),
             },
             Request::ShelfDelete { id } => match shelf.get(id) {
                 Some(item) if item.owner_user == my_user || hub.is_owner(remote) => {
                     shelf.remove(&item.id);
                     (Response::Ok, None)
                 }
-                _ => err("not on the shelf".into()),
+                _ => err(Code::NotFound, "not on the shelf"),
             },
-            _ => err("unexpected request".into()),
+            _ => err(Code::UnknownRequest, "unexpected request"),
         })
     }
 
     fn handle_hub_request(&self, req: &Request, remote: &str) -> Response {
         let Some(hub) = self.inner.hub.as_ref() else {
-            return Response::Err {
-                message: "this device is not a household server".into(),
-            };
+            return Response::refuse(
+                Code::UnknownRequest,
+                "this device is not a household server",
+            );
         };
-        let err = |e: anyhow::Error| Response::Err {
-            message: format!("{e}"),
-        };
+        let err = Response::failed;
         match req {
             Request::Join {
                 code,
@@ -2174,9 +2181,10 @@ impl Node {
             },
             Request::Admin { op } => {
                 if !hub.is_owner(remote) {
-                    return Response::Err {
-                        message: "only the owner can change the household".into(),
-                    };
+                    return Response::refuse(
+                        Code::NotAllowed,
+                        "only the owner can change the household",
+                    );
                 }
                 match hub.apply(op) {
                     Ok(Outcome::Created(id)) => Response::Created { id },
@@ -2193,9 +2201,7 @@ impl Node {
                     Err(e) => err(e),
                 }
             }
-            _ => Response::Err {
-                message: "unexpected request".into(),
-            },
+            _ => Response::refuse(Code::UnknownRequest, "unexpected request"),
         }
     }
 
@@ -2221,7 +2227,7 @@ impl Node {
         };
         let who = match self.authorize(remote, cap).await {
             Ok(w) => w,
-            Err(message) => return Ok(Response::Err { message }),
+            Err(refused) => return Ok(refused.into()),
         };
         let ev = &self.inner.events;
         Ok(match req {
@@ -2257,9 +2263,7 @@ impl Node {
                     });
                     Response::Ok
                 } else {
-                    Response::Err {
-                        message: "only web links can be opened".into(),
-                    }
+                    Response::refuse(Code::Other, "only web links can be opened")
                 }
             }
             Request::SmsPush {
@@ -2306,18 +2310,17 @@ impl Node {
                 match tokio::time::timeout(Duration::from_secs(20), rx).await {
                     Ok(Ok(value)) => {
                         if let Some(m) = value.get("error").and_then(|e| e.as_str()) {
-                            Response::Err {
-                                message: m.to_string(),
-                            }
+                            Response::refuse(Code::Other, m)
                         } else {
                             Response::Json { value }
                         }
                     }
                     _ => {
                         self.inner.rpc.lock().unwrap().remove(&req_id);
-                        Response::Err {
-                            message: "the device did not answer (is file sharing on?)".into(),
-                        }
+                        Response::refuse(
+                            Code::NoAnswer,
+                            "the device did not answer (is file sharing on?)",
+                        )
                     }
                 }
             }
@@ -2337,18 +2340,17 @@ impl Node {
                 match tokio::time::timeout(Duration::from_secs(10), rx).await {
                     Ok(Ok(value)) => {
                         if let Some(m) = value.get("error").and_then(|e| e.as_str()) {
-                            Response::Err {
-                                message: m.to_string(),
-                            }
+                            Response::refuse(Code::Other, m)
                         } else {
                             Response::Json { value }
                         }
                     }
                     _ => {
                         self.inner.rpc.lock().unwrap().remove(&req_id);
-                        Response::Err {
-                            message: "the phone did not answer (is screen sharing on?)".into(),
-                        }
+                        Response::refuse(
+                            Code::NoAnswer,
+                            "the phone did not answer (is screen sharing on?)",
+                        )
                     }
                 }
             }
@@ -2368,19 +2370,17 @@ impl Node {
                 match tokio::time::timeout(Duration::from_secs(15), rx).await {
                     Ok(Ok(value)) => {
                         if let Some(m) = value.get("error").and_then(|e| e.as_str()) {
-                            Response::Err {
-                                message: m.to_string(),
-                            }
+                            Response::refuse(Code::Other, m)
                         } else {
                             Response::Json { value }
                         }
                     }
                     _ => {
                         self.inner.rpc.lock().unwrap().remove(&req_id);
-                        Response::Err {
-                            message: "the phone did not answer (are phone calls shared on it?)"
-                                .into(),
-                        }
+                        Response::refuse(
+                            Code::NoAnswer,
+                            "the phone did not answer (are phone calls shared on it?)",
+                        )
                     }
                 }
             }
@@ -2401,19 +2401,17 @@ impl Node {
                 match tokio::time::timeout(Duration::from_secs(20), rx).await {
                     Ok(Ok(value)) => {
                         if let Some(m) = value.get("error").and_then(|e| e.as_str()) {
-                            Response::Err {
-                                message: m.to_string(),
-                            }
+                            Response::refuse(Code::Other, m)
                         } else {
                             Response::Json { value }
                         }
                     }
                     _ => {
                         self.inner.rpc.lock().unwrap().remove(&req_id);
-                        Response::Err {
-                            message: "the phone did not answer (are text messages shared on it?)"
-                                .into(),
-                        }
+                        Response::refuse(
+                            Code::NoAnswer,
+                            "the phone did not answer (are text messages shared on it?)",
+                        )
                     }
                 }
             }
@@ -2447,9 +2445,7 @@ impl Node {
             Request::File { name, size } => {
                 let max = 20u64 * 1024 * 1024 * 1024;
                 if *size > max {
-                    return Ok(Response::Err {
-                        message: "file too large".into(),
-                    });
+                    return Ok(Response::refuse(Code::Full, "file too large"));
                 }
                 let path = unique_path(&self.inner.cfg.download_dir, name).await;
                 let mut f = tokio::fs::File::create(&path).await?;
@@ -2458,9 +2454,7 @@ impl Node {
                 f.flush().await?;
                 if n != *size {
                     let _ = tokio::fs::remove_file(&path).await;
-                    Response::Err {
-                        message: "incomplete file".into(),
-                    }
+                    Response::refuse(Code::Other, "incomplete file")
                 } else {
                     let _ = ev.send(Event::FileReceived {
                         from: who.id,
@@ -2472,9 +2466,7 @@ impl Node {
                     Response::Ok
                 }
             }
-            _ => Response::Err {
-                message: "unexpected request".into(),
-            },
+            _ => Response::refuse(Code::UnknownRequest, "unexpected request"),
         })
     }
 }

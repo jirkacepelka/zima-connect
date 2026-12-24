@@ -295,19 +295,122 @@ pub enum Request {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Response {
     Ok,
-    Json { value: serde_json::Value },
-    PairOk { name: String, platform: String },
-    Joined { snapshot: SignedSnapshot },
-    Snapshot { snapshot: SignedSnapshot },
+    Json {
+        value: serde_json::Value,
+    },
+    PairOk {
+        name: String,
+        platform: String,
+    },
+    Joined {
+        snapshot: SignedSnapshot,
+    },
+    Snapshot {
+        snapshot: SignedSnapshot,
+    },
     NotModified,
-    InviteCode { code: String },
-    Created { id: String },
+    InviteCode {
+        code: String,
+    },
+    Created {
+        id: String,
+    },
     Queued,
-    Shelf { items: Vec<ShelfItem> },
-    ShelfItem { item: ShelfItem },
-    Inbox { entries: Vec<Entry> },
-    Entry { entry: Entry },
-    Err { message: String },
+    Shelf {
+        items: Vec<ShelfItem>,
+    },
+    ShelfItem {
+        item: ShelfItem,
+    },
+    Inbox {
+        entries: Vec<Entry>,
+    },
+    Entry {
+        entry: Entry,
+    },
+    Err {
+        /// For people, in English.
+        message: String,
+        /// For the program. Older versions do not send it and skip it.
+        #[serde(default, skip_serializing_if = "Code::is_other")]
+        code: Code,
+    },
+}
+
+/// Why a request was refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Code {
+    /// The devices do not know each other.
+    NotPaired,
+    /// The device does not belong to the household (any more).
+    NotMember,
+    /// The devices know each other, but this was not allowed.
+    NotAllowed,
+    /// The pairing or join code is wrong, used or expired.
+    BadCode,
+    NotFound,
+    /// Too large, or there is no room.
+    Full,
+    /// The app on the other device did not answer in time.
+    NoAnswer,
+    UnknownRequest,
+    /// Everything else, also codes from newer versions.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl Code {
+    fn is_other(&self) -> bool {
+        *self == Code::Other
+    }
+}
+
+/// The other device answered, and the answer was no. In an `anyhow::Error` it can be found with
+/// `downcast_ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub code: Code,
+    pub message: String,
+}
+
+impl Refused {
+    pub fn new(code: Code, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self { code, message }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl From<Refused> for Response {
+    fn from(r: Refused) -> Self {
+        Response::Err {
+            message: r.message,
+            code: r.code,
+        }
+    }
+}
+
+impl Response {
+    pub fn refuse(code: Code, message: impl Into<String>) -> Self {
+        Refused::new(code, message).into()
+    }
+
+    /// The answer for an operation that failed; its code is kept.
+    pub fn failed(e: anyhow::Error) -> Self {
+        match e.downcast::<Refused>() {
+            Ok(r) => r.into(),
+            Err(e) => Self::refuse(Code::Other, e.to_string()),
+        }
+    }
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
