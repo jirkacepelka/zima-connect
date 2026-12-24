@@ -95,6 +95,7 @@ fn safe_id(id: &str) -> bool {
 impl Mailbox {
     pub fn open(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
+        crate::receiving::tidy(&dir);
         let m = Self { dir };
         m.prune();
         Ok(m)

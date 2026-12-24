@@ -97,6 +97,7 @@ pub fn clean_name(name: &str) -> String {
 impl Shelf {
     pub fn open(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
+        crate::receiving::tidy(&dir);
         let s = Self { dir };
         s.prune();
         Ok(s)

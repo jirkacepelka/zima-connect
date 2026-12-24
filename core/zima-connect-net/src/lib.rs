@@ -19,6 +19,7 @@ pub mod localsend;
 mod mailbox;
 mod proto;
 pub mod quickshare;
+mod receiving;
 pub mod safefile;
 mod seal;
 mod shelf;
@@ -47,6 +48,7 @@ use links::Links;
 use mailbox::{Item, Kind, Mailbox, Payload};
 use proto::{parse, read_frame_within, write_introduced, write_msg, Request, Response};
 pub use proto::{About, Code, FilesOp, PhoneOp, Refused, RemoteInput, ScreenOp, SmsOp};
+use receiving::Receiving;
 pub use shelf::{Audience, ShelfItem};
 pub use store::Peer;
 use store::Store;
@@ -389,6 +391,7 @@ impl Node {
             }
         }
         tokio::fs::create_dir_all(&cfg.download_dir).await?;
+        receiving::tidy(&cfg.download_dir);
         let secret = load_or_create_key(&cfg.data_dir.join("identity.key"))?;
 
         let builder = if cfg.internet {
@@ -1537,16 +1540,11 @@ impl Node {
         let Response::ShelfItem { item } = answer else {
             bail!("unexpected response")
         };
-        let path = unique_path(dir, &item.name).await;
-        let mut f = tokio::fs::File::create(&path).await?;
-        let mut limited = (&mut recv).take(item.size);
-        let n = tokio::io::copy(&mut limited, &mut f).await?;
-        f.flush().await?;
-        if n != item.size {
-            let _ = tokio::fs::remove_file(&path).await;
-            bail!("download was interrupted");
-        }
-        Ok(path)
+        let mut file = Receiving::begin(dir, &item.name, item.size).await?;
+        file.fill(&mut recv, item.size)
+            .await
+            .context("download was interrupted")?;
+        file.finish().await
     }
 
     /// Take a file off the shelf (the person who put it there, or the owner).
@@ -1696,45 +1694,35 @@ impl Node {
                 }
                 let mut opener = seal::Opener::new(self.inner.endpoint.secret_key(), &header)
                     .map_err(unusable)?;
-                let path = unique_path(&self.inner.cfg.download_dir, &name).await;
-                let mut f = tokio::fs::File::create(&path).await?;
+                let mut f = Receiving::begin(&self.inner.cfg.download_dir, &name, size).await?;
                 let mut consumed = seal::HEADER as u64;
                 let mut written = 0u64;
-                let ok: Result<()> = async {
-                    loop {
-                        let mut len = [0u8; 4];
-                        recv.read_exact(&mut len).await?;
-                        let len = u32::from_be_bytes(len) as usize;
-                        if len > seal::Opener::MAX_CT {
-                            return Err(unusable("corrupted item"));
-                        }
-                        let mut ct = vec![0u8; len];
-                        recv.read_exact(&mut ct).await?;
-                        consumed += 4 + len as u64;
-                        if consumed > total {
-                            return Err(unusable("corrupted item"));
-                        }
-                        let last = consumed == total;
-                        let pt = opener.open(&ct, last).map_err(unusable)?;
-                        written += pt.len() as u64;
-                        f.write_all(&pt).await?;
-                        if last {
-                            break;
-                        }
+                loop {
+                    let mut len = [0u8; 4];
+                    recv.read_exact(&mut len).await?;
+                    let len = u32::from_be_bytes(len) as usize;
+                    if len > seal::Opener::MAX_CT {
+                        return Err(unusable("corrupted item"));
                     }
-                    if written != size {
-                        return Err(unusable("incomplete file"));
+                    let mut ct = vec![0u8; len];
+                    recv.read_exact(&mut ct).await?;
+                    consumed += 4 + len as u64;
+                    if consumed > total {
+                        return Err(unusable("corrupted item"));
                     }
-                    // On the disk for certain before the server deletes its copy.
-                    f.sync_all().await?;
-                    Ok(())
+                    let last = consumed == total;
+                    let pt = opener.open(&ct, last).map_err(unusable)?;
+                    written += pt.len() as u64;
+                    f.file.write_all(&pt).await?;
+                    if last {
+                        break;
+                    }
                 }
-                .await;
-                if let Err(e) = ok {
-                    drop(f);
-                    let _ = tokio::fs::remove_file(&path).await;
-                    return Err(e);
+                if written != size {
+                    return Err(unusable("incomplete file"));
                 }
+                // On the disk for certain before the server deletes its copy.
+                let path = f.finish().await?;
                 let _ = ev.send(Event::FileReceived {
                     from: who.id,
                     from_name: who.name,
@@ -1995,14 +1983,8 @@ impl Node {
                 if entry.item.is_file() {
                     // Sealed bytes: the server stores what it cannot read.
                     let size = entry.item.size;
-                    let path = mb.data_path(&entry.id);
-                    let mut f = tokio::fs::File::create(&path).await?;
-                    let mut limited = recv.take(size);
-                    let n = tokio::io::copy(&mut limited, &mut f).await?;
-                    f.sync_all().await?;
-                    if n != size {
-                        let _ = tokio::fs::remove_file(&path).await;
-                        return Ok(err(Code::Other, "incomplete file"));
+                    if let Err(e) = store(&mb.data_path(&entry.id), size, recv).await {
+                        return Ok((Response::failed(e), None));
                     }
                 }
                 mb.commit(&entry)?;
@@ -2071,14 +2053,8 @@ impl Node {
                     Ok(i) => i,
                     Err(e) => return Ok((Response::failed(e), None)),
                 };
-                let path = shelf.data_path(&item.id);
-                let mut f = tokio::fs::File::create(&path).await?;
-                let mut limited = recv.take(*size);
-                let n = tokio::io::copy(&mut limited, &mut f).await?;
-                f.sync_all().await?;
-                if n != *size {
-                    let _ = tokio::fs::remove_file(&path).await;
-                    return Ok(err(Code::Other, "incomplete file"));
+                if let Err(e) = store(&shelf.data_path(&item.id), *size, recv).await {
+                    return Ok((Response::failed(e), None));
                 }
                 shelf.commit(&item)?;
                 (Response::ShelfItem { item }, None)
@@ -2421,28 +2397,48 @@ impl Node {
                 if *size > max {
                     return Ok(Response::refuse(Code::Full, "file too large"));
                 }
-                let path = unique_path(&self.inner.cfg.download_dir, name).await;
-                let mut f = tokio::fs::File::create(&path).await?;
-                let mut limited = recv.take(*size);
-                let n = tokio::io::copy(&mut limited, &mut f).await?;
-                f.flush().await?;
-                if n != *size {
-                    let _ = tokio::fs::remove_file(&path).await;
-                    Response::refuse(Code::Other, "incomplete file")
-                } else {
-                    let _ = ev.send(Event::FileReceived {
-                        from: who.id,
-                        from_name: who.name,
-                        name: name.clone(),
-                        path: path.to_string_lossy().into_owned(),
-                        size: n,
-                    });
-                    Response::Ok
+                match self.receive_file(name, *size, recv).await {
+                    Ok(path) => {
+                        let _ = ev.send(Event::FileReceived {
+                            from: who.id,
+                            from_name: who.name,
+                            name: name.clone(),
+                            path: path.to_string_lossy().into_owned(),
+                            size: *size,
+                        });
+                        Response::Ok
+                    }
+                    Err(e) => Response::failed(e),
                 }
             }
             _ => Response::refuse(Code::UnknownRequest, "unexpected request"),
         })
     }
+}
+
+impl Node {
+    async fn receive_file<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        name: &str,
+        size: u64,
+        recv: &mut R,
+    ) -> Result<PathBuf> {
+        let mut file = Receiving::begin(&self.inner.cfg.download_dir, name, size).await?;
+        file.fill(recv, size).await?;
+        file.finish().await
+    }
+}
+
+/// Server: store what follows a request as `path`, complete or not at all.
+async fn store<R: tokio::io::AsyncRead + Unpin>(
+    path: &Path,
+    size: u64,
+    recv: &mut R,
+) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut file = Receiving::begin(dir, "upload", size).await?;
+    file.fill(recv, size).await?;
+    file.finish_as(path).await
 }
 
 fn parse_ticket(ticket: &str) -> Result<Ticket> {
@@ -2516,39 +2512,6 @@ fn restrict(path: &Path) {
 
 #[cfg(not(unix))]
 fn restrict(_: &Path) {}
-
-/// Sanitised, collision-free destination path inside `dir`.
-async fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let clean: String = Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file")
-        .chars()
-        .map(|c| {
-            if c.is_control() || "<>:\"/\\|?*".contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let mut p = dir.join(&clean);
-    let mut i = 1;
-    while tokio::fs::try_exists(&p).await.unwrap_or(false) {
-        let stem = Path::new(&clean)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file");
-        let ext = Path::new(&clean).extension().and_then(|s| s.to_str());
-        let n = match ext {
-            Some(e) => format!("{stem} ({i}).{e}"),
-            None => format!("{stem} ({i})"),
-        };
-        p = dir.join(n);
-        i += 1;
-    }
-    p
-}
 
 impl Node {
     /// The verified household data this device currently holds (people, devices, rules).

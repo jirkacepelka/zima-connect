@@ -16,6 +16,7 @@ serde_json = "1"
 anyhow = "1"
 base64 = "0.22"
 rand = "0.8"
+fs4 = "1"
 tracing = "0.1"
 # End-to-end sealing of items kept on the server for offline devices
 ed25519-dalek = "2"
