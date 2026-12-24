@@ -3,7 +3,7 @@
 //! * Speaks the Zima Connect P2P protocol (devices join, sync people and policy, offline queue).
 //! * Serves the administration dashboard (password protected) for people, devices and policy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,12 +17,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use zima_connect_net::{AdminOp, Node, NodeConfig, RelaySetting};
+use zima_connect_net::{safefile, AdminOp, Node, NodeConfig, RelaySetting};
 
 mod admin;
 mod update;
 
-use admin::{Admin, Denied};
+use admin::{Admin, Denied, Sessions};
 
 const DASHBOARD: &str = include_str!("dashboard.html");
 const FONT_SANS: &[u8] = include_bytes!("fonts/Geist-Variable.woff2");
@@ -61,7 +61,9 @@ struct AppState {
     update: Mutex<Option<update::Info>>,
     update_checked: Mutex<Option<Instant>>,
     admin: Admin,
-    sessions: Mutex<HashSet<String>>,
+    sessions: Mutex<Sessions>,
+    /// When somebody last looked at the dashboard. Without that phones are not woken up.
+    viewed: Mutex<Option<Instant>>,
     /// device id -> round-trip ms (None = unreachable), refreshed in the background.
     probes: Mutex<HashMap<String, Option<u64>>>,
     started: Instant,
@@ -145,12 +147,15 @@ impl AppState {
         cookie
             .split(';')
             .filter_map(|p| p.trim().split_once('='))
-            .any(|(k, v)| k == SESSION_COOKIE && self.sessions.lock().unwrap().contains(v))
+            .any(|(k, v)| {
+                k == SESSION_COOKIE && self.sessions.lock().unwrap().valid(v, Instant::now())
+            })
     }
 
     fn new_session(&self) -> String {
         let token = rand_hex(32);
-        self.sessions.lock().unwrap().insert(token.clone());
+        let mut s = self.sessions.lock().unwrap();
+        s.add(token.clone(), Instant::now());
         token
     }
 }
@@ -241,7 +246,11 @@ async fn change_password(
         return err(StatusCode::UNAUTHORIZED, "sign in first");
     }
     match st.admin.change(from.ip(), b.current, b.new).await {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => {
+            // Everybody else has to sign in with the new one.
+            st.sessions.lock().unwrap().clear();
+            with_session(&st.new_session(), json!({ "ok": true }))
+        }
         Err(e) => denied(e, "current password is wrong"),
     }
 }
@@ -253,6 +262,7 @@ async fn state(State(st): St, headers: HeaderMap) -> Response {
     let Some(d) = st.node.hub_dashboard() else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "not a household server");
     };
+    *st.viewed.lock().unwrap() = Some(Instant::now());
     let probes = st.probes.lock().unwrap().clone();
     let devices: Vec<Value> = d
         .devices
@@ -350,10 +360,9 @@ async fn set_relay(State(st): St, headers: HeaderMap, Json(b): Json<RelayBody>) 
             port: if b.port == 0 { 3340 } else { b.port },
             exclusive: b.exclusive,
         };
-        let _ = std::fs::write(
-            &st.relay_path,
-            serde_json::to_vec_pretty(&*c).unwrap_or_default(),
-        );
+        if let Err(e) = safefile::save_json(&st.relay_path, &*c) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}"));
+        }
     }
     if let Err(e) = st.apply_relay().await {
         return err(StatusCode::BAD_REQUEST, &e);
@@ -442,6 +451,9 @@ fn spawn_prober(st: Arc<AppState>) {
                 .hub_dashboard()
                 .map(|d| d.devices.into_iter().map(|x| x.id).collect())
                 .unwrap_or_default();
+            while !(st.viewed.lock().unwrap()).is_some_and(|t| t.elapsed().as_secs() < 60) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             let mut tasks = Vec::new();
             for id in ids {
                 let node = st.node.clone();
@@ -492,15 +504,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let relay_path = data_dir.join("relay.json");
-    let relay_cfg: RelayCfg = std::fs::read(&relay_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(RelayCfg {
-            enabled: false,
-            host: String::new(),
-            port: 3340,
-            exclusive: false,
-        });
+    let relay_cfg: Option<RelayCfg> = safefile::load_json(&relay_path).unwrap_or_else(|e| {
+        println!("Warning: the settings of the relay are lost, set them again: {e:#}");
+        let _ = safefile::set_aside(&relay_path);
+        None
+    });
+    let relay_cfg = relay_cfg.unwrap_or(RelayCfg {
+        enabled: false,
+        host: String::new(),
+        port: 3340,
+        exclusive: false,
+    });
 
     let st = Arc::new(AppState {
         node: node.clone(),
@@ -511,8 +525,9 @@ async fn main() -> anyhow::Result<()> {
         update: Mutex::new(None),
         update_checked: Mutex::new(None),
         admin: password,
-        sessions: Mutex::new(HashSet::new()),
+        sessions: Mutex::default(),
         probes: Mutex::new(HashMap::new()),
+        viewed: Mutex::new(None),
         started: Instant::now(),
     });
 

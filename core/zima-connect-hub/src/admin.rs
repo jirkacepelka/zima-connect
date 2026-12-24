@@ -101,6 +101,35 @@ pub struct Admin {
     checking: tokio::sync::Mutex<()>,
 }
 
+/// Who is signed in: until 30 days pass (as the cookie), the password changes or the server restarts.
+#[derive(Default)]
+pub struct Sessions(HashMap<String, Instant>);
+
+impl Sessions {
+    pub const DAYS: u64 = 30;
+
+    pub fn add(&mut self, token: String, now: Instant) {
+        self.0.retain(|_, at| Self::fresh(*at, now));
+        self.0.insert(token, now);
+    }
+
+    pub fn valid(&self, token: &str, now: Instant) -> bool {
+        self.0.get(token).is_some_and(|at| Self::fresh(*at, now))
+    }
+
+    pub fn remove(&mut self, token: &str) {
+        self.0.remove(token);
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn fresh(at: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(at) < Duration::from_secs(Self::DAYS * 24 * 3600)
+    }
+}
+
 /// 8 letters and digits that cannot be mistaken for one another.
 fn new_code() -> String {
     const SIGNS: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -362,6 +391,20 @@ mod tests {
         // Even the right password has to wait there, elsewhere it does not.
         assert!(matches!(a.check(YOU, pw()).await, Err(Denied::Wait(_))));
         a.check(ME, pw()).await.unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_ends() {
+        let mut s = Sessions::default();
+        let t = Instant::now();
+        let day = |n: u64| t + Duration::from_secs(n * 24 * 3600);
+        s.add("a".into(), t);
+        assert!(s.valid("a", day(29)) && !s.valid("b", t));
+        assert!(!s.valid("a", day(30)));
+        s.add("b".into(), day(40));
+        assert_eq!(s.0.len(), 1, "old ones are forgotten");
+        s.clear();
+        assert!(!s.valid("b", day(40)));
     }
 
     #[test]
