@@ -44,7 +44,7 @@ use base64::Engine;
 use iroh::endpoint::{presets, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 
 pub use events::{next_event, Next};
@@ -685,7 +685,7 @@ impl Node {
             return ctx(send.finish());
         };
 
-        let mut stream_after: Option<PathBuf> = None;
+        let mut stream_after: Option<After> = None;
         let resp = match &req {
             Request::Deposit { .. }
             | Request::Inbox
@@ -694,7 +694,7 @@ impl Node {
                 let (r, p) = self
                     .handle_mailbox_request(&req, &mut recv, &remote)
                     .await?;
-                stream_after = p;
+                stream_after = p.map(After::whole);
                 r
             }
             Request::ShelfPut { .. }
@@ -702,7 +702,7 @@ impl Node {
             | Request::ShelfGet { .. }
             | Request::ShelfDelete { .. } => {
                 let (r, p) = self.handle_shelf_request(&req, &mut recv, &remote).await?;
-                stream_after = p;
+                stream_after = p.map(After::whole);
                 r
             }
             Request::Join { .. }
@@ -761,7 +761,13 @@ impl Node {
                     Response::refuse(Code::BadCode, "invalid or expired pairing code")
                 }
             }
-            _ => self.handle_device_request(&req, &mut recv, &remote).await?,
+            _ => {
+                let r = self.handle_device_request(&req, &mut recv, &remote).await?;
+                let raw = About::of(&frame).is_some_and(|a| a.can("raw_files"));
+                let (r, piece) = answers::file_piece(&req, r, raw).await;
+                stream_after = piece;
+                r
+            }
         };
         if matches!(resp, Response::Err { .. }) {
             write_msg(&mut send, &resp).await?;
@@ -775,11 +781,29 @@ impl Node {
             }
             write_introduced(&mut send, &resp).await?;
         }
-        if let Some(p) = stream_after {
-            let mut f = tokio::fs::File::open(p).await?;
-            tokio::io::copy(&mut f, &mut send).await?;
+        if let Some(a) = stream_after {
+            let mut f = tokio::fs::File::open(a.path).await?;
+            f.seek(std::io::SeekFrom::Start(a.offset)).await?;
+            tokio::io::copy(&mut f.take(a.len), &mut send).await?;
         }
         ctx(send.finish())
+    }
+}
+
+/// Part of a file that follows an answer.
+struct After {
+    path: PathBuf,
+    offset: u64,
+    len: u64,
+}
+
+impl After {
+    fn whole(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            len: u64::MAX,
+        }
     }
 }
 

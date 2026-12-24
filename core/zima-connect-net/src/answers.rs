@@ -231,3 +231,53 @@ impl Node {
         file.finish().await
     }
 }
+
+/// The most a device without "raw_files" gets at once.
+const MAX_PIECE: u64 = 768 * 1024;
+
+/// The app only names the file it agreed to share (`{ "file": path }`); here its content is added,
+/// raw after the answer or inside it for older devices. The name of the file never leaves.
+pub(crate) async fn file_piece(
+    req: &Request,
+    resp: Response,
+    raw: bool,
+) -> (Response, Option<After>) {
+    let Request::Files {
+        op: FilesOp::Read { offset, len, .. },
+    } = req
+    else {
+        return (resp, None);
+    };
+    let path = match &resp {
+        Response::Json { value } => value["file"].as_str().map(PathBuf::from),
+        _ => None,
+    };
+    let Some(path) = path else {
+        return (resp, None);
+    };
+    let piece = async {
+        let mut f = tokio::fs::File::open(&path).await?;
+        let size = f.metadata().await?.len();
+        let len = (*len).min(size.saturating_sub(*offset));
+        if raw {
+            let value =
+                serde_json::json!({ "size": size, "eof": offset + len >= size, "raw": len });
+            let offset = *offset;
+            return Ok((value, Some(After { path, offset, len })));
+        }
+        let mut buf = Vec::new();
+        f.seek(std::io::SeekFrom::Start(*offset)).await?;
+        f.take(len.min(MAX_PIECE)).read_to_end(&mut buf).await?;
+        let eof = offset + buf.len() as u64 >= size;
+        let data = base64::engine::general_purpose::STANDARD.encode(&buf);
+        let value = serde_json::json!({ "size": size, "eof": eof, "data": data });
+        Ok::<_, std::io::Error>((value, None))
+    };
+    match piece.await {
+        Ok((value, after)) => (Response::Json { value }, after),
+        Err(e) => {
+            let m = format!("cannot open the file: {e}");
+            (Response::refuse(Code::Other, m), None)
+        }
+    }
+}

@@ -171,7 +171,7 @@ pub async fn files_list(peer_id: String, path: String, state: State<'_, SharedSt
 pub async fn files_save(peer_id: String, path: String, app: AppHandle, state: State<'_, SharedState>) -> Result<String, String> {
     let dir = app.path().download_dir().map_err(|e| e.to_string())?.join("Zima Connect");
     let from = peer_name(&state, &peer_id);
-    let target = crate::files::download(&state, &peer_id, &path, dir).await.map_err(|e| format!("{e:#}"))?;
+    let target = state.node.download(&peer_id, &path, &dir).await.map_err(|e| format!("{e:#}"))?;
     let shown = target.to_string_lossy().into_owned();
     state.log("file", format!("Copied {}", target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), format!("from {from}"), true, Some(shown.clone()));
     Ok(shown)

@@ -17,7 +17,7 @@ Each request has its own two-way stream:
 
 1. the request: length (4 bytes, big endian, at most 4 MB) and JSON with the field `t`,
 2. for some requests, raw data right after it (`file`, `shelf_put`, `deposit` of a file),
-3. the answer in the same form, for some requests followed by raw data (`shelf_get`, `fetch`).
+3. the answer in the same form, for some requests followed by raw data (`shelf_get`, `fetch`, reading in `files`).
 
 A request has to keep arriving: ten seconds without data end it. Raw data has no time limit.
 

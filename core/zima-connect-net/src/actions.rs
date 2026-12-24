@@ -125,8 +125,11 @@ impl Node {
         }
     }
 
-    /// Browse the files another device shares.
+    /// Browse the files another device shares. For their content see [`read_file`](Self::read_file).
     pub async fn files(&self, peer_id: &str, op: FilesOp) -> Result<serde_json::Value> {
+        if matches!(op, FilesOp::Read { .. }) {
+            bail!("use read_file or download");
+        }
         match self
             .request_peer(peer_id, Request::Files { op }, Some(Cap::Storage), None)
             .await?
@@ -135,6 +138,65 @@ impl Node {
             Response::Ok => Ok(serde_json::Value::Null),
             _ => bail!("unexpected response"),
         }
+    }
+
+    /// Up to `len` bytes of a file another device shares; fewer at its end, and from a device with
+    /// an older version.
+    pub async fn read_file(
+        &self,
+        peer: &str,
+        path: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let piece = self.piece(peer, path, offset, len).await?;
+        piece.write_to(&mut out).await?;
+        Ok(out)
+    }
+
+    /// Copy a file another device shares into `dir`; returns where it landed.
+    pub async fn download(&self, peer: &str, path: &str, dir: &Path) -> Result<PathBuf> {
+        tokio::fs::create_dir_all(dir).await?;
+        let name = path.rsplit('/').next().unwrap_or("file");
+        let mut piece = self.piece(peer, path, 0, ALL).await?;
+        let mut file = Receiving::begin(dir, name, piece.size).await?;
+        let mut have = 0;
+        loop {
+            let end = piece.eof;
+            let n = piece.write_to(&mut file.file).await?;
+            have += n;
+            if end {
+                return file.finish().await;
+            }
+            if n == 0 {
+                bail!("the file ended early");
+            }
+            piece = self.piece(peer, path, have, ALL).await?;
+        }
+    }
+
+    async fn piece(&self, peer: &str, path: &str, offset: u64, len: u64) -> Result<Piece> {
+        self.can_send(peer, Some(Cap::Storage))?;
+        let addr = EndpointAddr::from(links::peer_id(peer)?);
+        let path = path.to_string();
+        let op = FilesOp::Read { path, offset, len };
+        let (answer, recv, busy) = self.call(addr, Request::Files { op }, None).await?;
+        let Response::Json { value } = answer else {
+            bail!("unexpected response")
+        };
+        let data = match (value["raw"].as_u64(), value["data"].as_str()) {
+            (Some(n), _) if n <= len => Data::Follows(recv, n, busy),
+            (None, Some(text)) => {
+                Data::Here(base64::engine::general_purpose::STANDARD.decode(text)?)
+            }
+            _ => bail!("unexpected response"),
+        };
+        Ok(Piece {
+            size: value["size"].as_u64().unwrap_or(0),
+            eof: value["eof"].as_bool().unwrap_or(true),
+            data,
+        })
     }
 
     /// The app answers a request that arrived as `Event::FilesRequest`.
@@ -302,5 +364,39 @@ impl Node {
         self.can_send(peer_id, cap)?;
         let id = links::peer_id(peer_id)?;
         self.request(EndpointAddr::from(id), req, body).await
+    }
+}
+
+/// As much as there is. (Older phones read the number as a signed one.)
+const ALL: u64 = 1 << 40;
+
+/// A part of another device's file on its way here.
+struct Piece {
+    size: u64,
+    eof: bool,
+    data: Data,
+}
+
+enum Data {
+    /// In the answer, from versions up to 0.5.5.
+    Here(Vec<u8>),
+    Follows(RecvStream, u64, links::Busy),
+}
+
+impl Piece {
+    async fn write_to<W: tokio::io::AsyncWrite + Unpin>(self, out: &mut W) -> Result<u64> {
+        match self.data {
+            Data::Here(bytes) => {
+                out.write_all(&bytes).await?;
+                Ok(bytes.len() as u64)
+            }
+            Data::Follows(recv, n, _busy) => {
+                let got = tokio::io::copy(&mut recv.take(n), out).await?;
+                if got != n {
+                    bail!("the file did not arrive whole");
+                }
+                Ok(n)
+            }
+        }
     }
 }

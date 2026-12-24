@@ -9,9 +9,6 @@ use serde_json::{json, Value};
 
 use crate::proto::FilesOp;
 
-/// The most one read returns.
-pub const MAX_READ: u64 = 768 * 1024;
-
 /// `roots` are shown as the top-level folders: `("Documents", /home/me/Documents)`.
 /// With one root the folder itself is the top.
 pub fn answer(roots: &[(String, PathBuf)], op: &FilesOp) -> Value {
@@ -103,37 +100,11 @@ fn run(roots: &[(String, PathBuf)], op: &FilesOp) -> Result<Value, String> {
                 json!({ "dir": m.is_dir(), "size": if m.is_dir() { 0 } else { m.len() }, "mtime": mtime(&m) }),
             )
         }
-        FilesOp::Read { path, offset, len } => {
-            use std::io::{Read, Seek, SeekFrom};
-            let Some(p) = resolve(roots, path)? else {
-                return Err("that is a folder".into());
-            };
-            let mut f =
-                std::fs::File::open(&p).map_err(|e| format!("cannot open the file: {e}"))?;
-            let m = f.metadata().map_err(|e| e.to_string())?;
-            if m.is_dir() {
-                return Err("that is a folder".into());
-            }
-            let want = (*len).min(MAX_READ);
-            f.seek(SeekFrom::Start(*offset))
-                .map_err(|e| e.to_string())?;
-            let mut buf = vec![0u8; want as usize];
-            let mut got = 0;
-            while got < buf.len() {
-                let n = f.read(&mut buf[got..]).map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                got += n;
-            }
-            buf.truncate(got);
-            use base64::Engine;
-            Ok(json!({
-                "data": base64::engine::general_purpose::STANDARD.encode(&buf),
-                "size": m.len(),
-                "eof": offset + got as u64 >= m.len(),
-            }))
-        }
+        // The node sends the content itself, see `Node::file_piece`.
+        FilesOp::Read { path, .. } => match resolve(roots, path)? {
+            Some(p) if p.is_file() => Ok(json!({ "file": p })),
+            _ => Err("that is not a file".into()),
+        },
     }
 }
 
@@ -164,12 +135,8 @@ mod tests {
                 len: 100,
             },
         );
-        assert_eq!(r["eof"], true);
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(r["data"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(bytes, b"world");
+        let real = std::fs::read(r["file"].as_str().unwrap()).unwrap();
+        assert_eq!(real, b"hello world");
         for bad in [
             "/../x",
             "/sub/../../x",

@@ -6,7 +6,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
-import android.util.Base64
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,12 +27,9 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.RandomAccessFile
 
 /** The files of this phone for the owner's other devices: browse and copy, read-only (opt-in). */
 object FilesBridge {
-    private const val MAX_READ = 768 * 1024
-
     fun enabled(ctx: Context) = ctx.getSharedPreferences("zc", Context.MODE_PRIVATE).getBoolean("files_share", false)
 
     /** Reading everything on the phone needs the "all files" permission the person grants in Settings. */
@@ -76,22 +72,8 @@ object FilesBridge {
                 "read" -> {
                     val f = resolve(op.optString("path")) ?: return err("that location is not available")
                     if (!f.isFile) return err("that is not a file")
-                    val offset = op.optLong("offset", 0)
-                    val want = minOf(op.optLong("len", MAX_READ.toLong()), MAX_READ.toLong()).toInt()
-                    RandomAccessFile(f, "r").use { r ->
-                        r.seek(offset)
-                        val buf = ByteArray(want)
-                        var got = 0
-                        while (got < want) {
-                            val n = r.read(buf, got, want - got)
-                            if (n <= 0) break
-                            got += n
-                        }
-                        JSONObject()
-                            .put("data", Base64.encodeToString(buf, 0, got, Base64.NO_WRAP))
-                            .put("size", f.length())
-                            .put("eof", offset + got >= f.length())
-                    }
+                    // The library reads and sends the content itself; the location stays on the phone.
+                    JSONObject().put("file", f.canonicalPath)
                 }
                 else -> err("unknown request")
             }

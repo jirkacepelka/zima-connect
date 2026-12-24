@@ -3,8 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Result};
-use base64::Engine;
+use anyhow::{anyhow, Result};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
@@ -96,45 +95,7 @@ impl Fs for DavFs {
         let s = self.0.clone();
         Box::pin(async move {
             let id = DavFs::id_of(&s, &device)?;
-            let v = s.node.files(&id, FilesOp::Read { path, offset, len }).await?;
-            let data = v["data"].as_str().ok_or_else(|| anyhow!("no data"))?;
-            Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
+            s.node.read_file(&id, &path, offset, len).await
         })
     }
-}
-
-/// Copy a file of another device into `dest_dir`; returns where it landed.
-pub async fn download(state: &AppState, peer: &str, path: &str, dest_dir: PathBuf) -> Result<PathBuf> {
-    use tokio::io::AsyncWriteExt;
-    let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("file");
-    let name: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
-    tokio::fs::create_dir_all(&dest_dir).await?;
-    let mut target = dest_dir.join(&name);
-    let mut n = 1;
-    while target.exists() {
-        let p = std::path::Path::new(&name);
-        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
-        let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        target = dest_dir.join(format!("{stem} ({n}){ext}"));
-        n += 1;
-    }
-    let part = target.with_extension("part");
-    let mut out = tokio::fs::File::create(&part).await?;
-    let mut offset = 0u64;
-    loop {
-        let v = state.node.files(peer, FilesOp::Read { path: path.into(), offset, len: 768 * 1024 }).await?;
-        let data = base64::engine::general_purpose::STANDARD.decode(v["data"].as_str().ok_or_else(|| anyhow!("no data"))?)?;
-        out.write_all(&data).await?;
-        offset += data.len() as u64;
-        if v["eof"].as_bool().unwrap_or(true) || data.is_empty() {
-            break;
-        }
-    }
-    out.flush().await?;
-    drop(out);
-    if offset == 0 && !part.exists() {
-        bail!("nothing arrived");
-    }
-    tokio::fs::rename(&part, &target).await?;
-    Ok(target)
 }

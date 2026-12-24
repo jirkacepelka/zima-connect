@@ -69,7 +69,6 @@ impl Fs for Folder {
     ) -> BoxFuture<'static, anyhow::Result<Vec<u8>>> {
         let root = self.0.clone();
         Box::pin(async move {
-            use base64::Engine;
             let v = localfs::answer(
                 &[("Files".to_string(), root)],
                 &FilesOp::Read { path, offset, len },
@@ -77,8 +76,9 @@ impl Fs for Folder {
             if let Some(e) = v.get("error") {
                 anyhow::bail!("{e}");
             }
-            Ok(base64::engine::general_purpose::STANDARD
-                .decode(v["data"].as_str().unwrap_or(""))?)
+            let all = std::fs::read(v["file"].as_str().unwrap())?;
+            let end = all.len().min((offset + len) as usize);
+            Ok(all[(offset as usize).min(end)..end].to_vec())
         })
     }
 }

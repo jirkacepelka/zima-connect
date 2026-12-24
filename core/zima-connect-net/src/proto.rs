@@ -87,7 +87,8 @@ pub enum FilesOp {
     List { path: String },
     /// { dir, size, mtime }
     Stat { path: String },
-    /// A piece of a file as { data (base64), size, eof }; at most about 768 kB at a time.
+    /// A piece of a file as { size, eof, raw }, followed by `raw` raw bytes. For devices without
+    /// "raw_files" it is { size, eof, data (base64) }, at most 768 kB at a time.
     Read { path: String, offset: u64, len: u64 },
 }
 
@@ -135,6 +136,8 @@ const FEATURES: &[&str] = &[
     "keep",
     // The server says when something changed ([`Request::Changed`]).
     "push",
+    // Pieces of files as raw bytes after the answer ([`FilesOp::Read`]).
+    "raw_files",
 ];
 
 /// What another device said about its version, see [`crate::Node::about`].
