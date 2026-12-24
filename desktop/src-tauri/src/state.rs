@@ -42,6 +42,8 @@ pub struct AppState {
     pub batteries: Mutex<HashMap<String, (u8, bool)>>,
     /// Texts and links waiting for the user.
     pub offers: Offers,
+    /// Windows that show a phone's screen; dropping the sender ends it.
+    pub watching: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     pub remote: crate::remote::Control,
 }
 
@@ -76,6 +78,7 @@ impl AppState {
             settings: Mutex::new(settings),
             batteries: Mutex::new(HashMap::new()),
             offers: Offers::default(),
+            watching: Mutex::new(HashMap::new()),
         }
     }
 

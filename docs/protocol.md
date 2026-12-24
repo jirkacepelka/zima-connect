@@ -29,7 +29,7 @@ A request has to keep arriving: ten seconds without data end it. Raw data has no
 | `ring`, `ring_stop` | find a device |
 | `remote` | touchpad, keyboard, media keys |
 | `sms`, `sms_push`, `phone`, `phone_push` | texts and calls of a phone |
-| `files`, `screen` | files and screen another device shares |
+| `files`, `screen` | files and screen another device shares; the screen (`watch`) is one lasting stream, see `screen.rs` |
 
 | To the server | |
 |---|---|

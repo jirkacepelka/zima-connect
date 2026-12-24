@@ -69,12 +69,16 @@ object ScreenBridge {
 
     @Volatile var wantKey: (() -> Unit)? = null
 
+    /** When a device with a version up to 0.5.5 last asked for pictures; newer ones get a stream. */
+    @Volatile private var asked = 0L
+
     fun reset() = synchronized(lock) {
         chunks.clear()
         lock.notifyAll()
     }
 
     fun push(data: ByteArray, key: Boolean, ts: Long) = synchronized(lock) {
+        if (System.currentTimeMillis() - asked > 5_000) return chunks.clear()
         if (key) chunks.clear()
         if (chunks.isEmpty() && !key) return
         chunks.add(Chunk(++seq, key, ts, data))
@@ -83,8 +87,9 @@ object ScreenBridge {
 
     /** Everything after [after]; from the last key frame when the viewer is new or fell behind. */
     private fun video(after: Long): JSONObject {
+        asked = System.currentTimeMillis()
         val deadline = System.currentTimeMillis() + 250
-        var asked = false
+        var wanted = false
         synchronized(lock) {
             while (true) {
                 val first = chunks.firstOrNull()
@@ -100,8 +105,8 @@ object ScreenBridge {
                     }
                     return JSONObject().put("frames", arr).put("codec", codec).put("width", width).put("height", height)
                 }
-                if (first == null && !asked) {
-                    asked = true
+                if (first == null && !wanted) {
+                    wanted = true
                     wantKey?.invoke()
                 }
                 val left = deadline - System.currentTimeMillis()
@@ -122,6 +127,7 @@ object ScreenBridge {
                     if (!running) ScreenAsk.request(ctx)
                     JSONObject().put("ok", true).put("sharing", running)
                 }
+                "watch" -> if (running) JSONObject().put("ok", true) else err("Screen sharing is off on the phone. Turn it on in the app's settings.")
                 "video" -> {
                     if (!running) return err("Screen sharing is off on the phone. Turn it on in the app's settings.")
                     video(op.optLong("after", -1))
@@ -271,12 +277,13 @@ class ScreenService : Service() {
             val handler = Handler(t.looper)
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 5_000_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 // A still screen still sends a picture now and then, so a new viewer is never stuck.
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000)
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // real time
                 if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
             val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -298,8 +305,8 @@ class ScreenService : Service() {
                                 val i = (0 until bytes.size - 7).firstOrNull { bytes[it].toInt() == 0 && bytes[it + 1].toInt() == 0 && bytes[it + 2].toInt() == 1 && bytes[it + 3].toInt() and 0x1f == 7 }
                                 if (i != null) ScreenBridge.codec = "avc1." + (4..6).joinToString("") { "%02x".format(bytes[i + it]) }
                             }
-                            info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0 -> ScreenBridge.push(csd + bytes, true, info.presentationTimeUs)
-                            else -> ScreenBridge.push(bytes, false, info.presentationTimeUs)
+                            info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0 -> picture(codec, csd + bytes, true, info.presentationTimeUs)
+                            else -> picture(codec, bytes, false, info.presentationTimeUs)
                         }
                     } finally {
                         codec.releaseOutputBuffer(index, false)
@@ -326,8 +333,24 @@ class ScreenService : Service() {
         return START_NOT_STICKY
     }
 
+    private var bitrate = BITRATE
+
+    /** Off to the viewers, and the encoder learns what suits their line. */
+    private fun picture(encoder: MediaCodec, data: ByteArray, key: Boolean, ts: Long) {
+        ScreenBridge.push(data, key, ts)
+        val wish = Native.screenPicture(data, key, ts, ScreenBridge.codec, ScreenBridge.width, ScreenBridge.height)
+        if (wish shr 32 != 0L) ScreenBridge.wantKey?.invoke()
+        val rate = (wish and 0xffffffffL).toInt()
+        // Small steps are not worth the trouble.
+        if (rate > 0 && kotlin.math.abs(rate - bitrate) > bitrate / 20) {
+            bitrate = rate
+            runCatching { encoder.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, rate) }) }
+        }
+    }
+
     override fun onDestroy() {
         running = false
+        Thread { runCatching { Native.call("screen_end", "{}") } }.start()
         ScreenBridge.wantKey = null
         ScreenBridge.reset()
         display?.release()
@@ -343,6 +366,7 @@ class ScreenService : Service() {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         private const val NOTE_ID = 4711
+        private const val BITRATE = 4_000_000
 
         /** Observed by the settings card. */
         var running by mutableStateOf(false)

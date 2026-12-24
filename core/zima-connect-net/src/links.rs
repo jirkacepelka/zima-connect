@@ -32,6 +32,8 @@ const IDLE: Duration = Duration::from_secs(120);
 const IDLE_BACKGROUND: Duration = Duration::from_secs(5);
 /// How long a device may take to say what it wants. Data after the request (files) has no limit.
 pub(crate) const REQUEST: Duration = Duration::from_secs(10);
+/// For an answer to a request that stays open (the app behind it may take 10 s).
+const ANSWER: Duration = Duration::from_secs(15);
 /// Connections from devices that are neither paired nor in the household (yet), all together,
 /// and how long each may stay.
 const STRANGERS: usize = 32;
@@ -289,10 +291,36 @@ impl Node {
         let link = self.link_to(addr).await?;
         let busy = link.busy();
         let (resp, recv) = self.converse(&link, &req, body).await?;
-        if self.can_keep(&link.conn.remote_id()) {
-            self.keep(&link);
-        }
+        self.keep_if_possible(&link);
         Ok((resp, recv, busy))
+    }
+
+    /// Like `call`, and go on sending on the same stream afterwards.
+    pub(crate) async fn call_open(
+        &self,
+        addr: EndpointAddr,
+        req: Request,
+    ) -> Result<(Response, SendStream, RecvStream, Busy)> {
+        let link = self.link_to(addr).await?;
+        let busy = link.busy();
+        let talk = async {
+            let (mut send, mut recv) = ctx(link.conn.open_bi().await)?;
+            write_introduced(&mut send, &req).await?;
+            let resp = self.read_answer(&link, &mut recv).await?;
+            Ok((resp, send, recv))
+        };
+        let (resp, send, recv) = tokio::time::timeout(ANSWER, talk)
+            .await
+            .unwrap_or_else(|_| Err(Unreachable("no answer".into()).into()))
+            .map_err(|e| self.gone(&link, e))?;
+        self.keep_if_possible(&link);
+        Ok((resp, send, recv, busy))
+    }
+
+    fn keep_if_possible(&self, link: &Arc<Link>) {
+        if self.can_keep(&link.conn.remote_id()) {
+            self.keep(link);
+        }
     }
 
     /// Ask over this connection or not at all.

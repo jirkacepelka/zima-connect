@@ -125,10 +125,49 @@ pub async fn phone_op(peer_id: String, op: PhoneOp, state: State<'_, SharedState
     }
 }
 
-/// Look at or control a phone's screen: { op: "status" } | { op: "frame", max_width } | tap | hold | swipe | { op: "key", name }.
+/// Ask about or control a phone's screen: { op: "status" } | { op: "ask" } | tap | hold | swipe | { op: "key", name }.
 #[tauri::command]
 pub async fn screen_op(peer_id: String, op: zima_connect_net::ScreenOp, state: State<'_, SharedState>) -> Result<serde_json::Value, String> {
     state.node.screen(&peer_id, op).await.map_err(|e| format!("{e:#}"))
+}
+
+/// One picture for the window: complete (1 byte), time in microseconds (8), width (2), height (2),
+/// length of the codec's name (1), the name, the H.264 data. Numbers are little endian.
+fn picture_bytes(p: &zima_connect_net::Picture) -> Vec<u8> {
+    let codec = &p.format.codec.as_bytes()[..p.format.codec.len().min(255)];
+    let mut b = Vec::with_capacity(14 + codec.len() + p.data.len());
+    b.push(p.key as u8);
+    b.extend(p.ts.to_le_bytes());
+    b.extend((p.format.width as u16).to_le_bytes());
+    b.extend((p.format.height as u16).to_le_bytes());
+    b.push(codec.len() as u8);
+    b.extend(codec);
+    b.extend(&p.data);
+    b
+}
+
+/// Show a phone's screen in this window. Returns when it ends; a new call replaces the last one.
+#[tauri::command]
+pub async fn screen_watch(peer_id: String, pictures: tauri::ipc::Channel<tauri::ipc::Response>, window: tauri::WebviewWindow, state: State<'_, SharedState>) -> Result<(), String> {
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    state.watching.lock().unwrap().insert(window.label().into(), stop);
+    let watch = async {
+        let mut w = state.node.watch_screen(&peer_id).await?;
+        while let Some(p) = w.next().await? {
+            pictures.send(tauri::ipc::Response::new(picture_bytes(&p)))?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        r = watch => r.map_err(|e| format!("{e:#}")),
+        _ = &mut stopped => Ok(()),
+    }
+}
+
+/// The window stopped showing the screen.
+#[tauri::command]
+pub fn screen_unwatch(window: tauri::WebviewWindow, state: State<'_, SharedState>) {
+    state.watching.lock().unwrap().remove(window.label());
 }
 
 /// What is on this computer's clipboard (text), for the Send panel.
@@ -137,9 +176,14 @@ pub fn clipboard_text(app: AppHandle) -> Result<String, String> {
     app.clipboard().read_text().map_err(|e| e.to_string())
 }
 
+/// Any text as one part of an address.
+fn url_part(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 /// The phone's screen in its own window (one per device).
 #[tauri::command]
-pub async fn open_screen_window(peer_id: String, name: String, app: AppHandle) -> Result<(), String> {
+pub async fn open_screen_window(peer_id: String, name: String, app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
     use tauri::{WebviewUrl, WebviewWindowBuilder};
     let label = format!("screen-{}", peer_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect::<String>());
     if let Some(w) = app.get_webview_window(&label) {
@@ -148,15 +192,22 @@ pub async fn open_screen_window(peer_id: String, name: String, app: AppHandle) -
         let _ = w.set_focus();
         return Ok(());
     }
-    let enc = |s: &str| -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' { (b as char).to_string() } else { format!("%{b:02X}") }).collect() };
-    let url = format!("screen?peer={}&name={}", enc(&peer_id), enc(&name));
-    WebviewWindowBuilder::new(&app, label, WebviewUrl::App(url.into()))
+    let url = format!("screen?peer={}&name={}", url_part(&peer_id), url_part(&name));
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(format!("{name} · Zima Connect"))
         .inner_size(420.0, 860.0)
         .min_inner_size(260.0, 420.0)
         .resizable(true)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .on_window_event({
+            let (state, label) = (state.inner().clone(), label);
+            move |e| {
+                if matches!(e, tauri::WindowEvent::Destroyed) {
+                    state.watching.lock().unwrap().remove(&label);
+                }
+            }
+        });
     Ok(())
 }
 
@@ -197,7 +248,7 @@ pub fn files_explorer(peer_id: String, state: State<'_, SharedState>) -> Result<
     }
     #[cfg(not(windows))]
     {
-        let url = format!("dav://127.0.0.1:{port}/{secret}/{}", name.replace(' ', "%20"));
+        let url = format!("dav://127.0.0.1:{port}/{secret}/{}", url_part(&name));
         std::process::Command::new("xdg-open").arg(url).spawn().map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -743,4 +794,22 @@ pub fn reveal_path(path: String) {
 
 fn peer_name(state: &SharedState, id: &str) -> String {
     state.node.contacts().into_iter().find(|c| c.id == id).map(|c| c.name).unwrap_or_else(|| "device".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_for_the_window() {
+        let format = zima_connect_net::Format { codec: "avc1".into(), width: 720, height: 1600 };
+        let p = zima_connect_net::Picture { key: true, ts: 258, data: vec![7, 8], format };
+        let b = picture_bytes(&p);
+        assert_eq!(b, [&[1, 2, 1, 0, 0, 0, 0, 0, 0, 0xd0, 2, 0x40, 6, 4][..], b"avc1", &[7, 8]].concat());
+    }
+
+    #[test]
+    fn names_in_addresses() {
+        assert_eq!(url_part("Můj PC #1"), "M%C5%AFj%20PC%20%231");
+    }
 }

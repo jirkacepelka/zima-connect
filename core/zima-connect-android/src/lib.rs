@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use jni::objects::{JClass, JString};
-use jni::sys::{jlong, jstring};
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,7 +20,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use zima_connect_net::localsend::{self, LocalSend, LsEvent};
 use zima_connect_net::{next_event as next_event_of, Next};
-use zima_connect_net::{AdminOp, Cap, Event, Node, NodeConfig, RemoteInput, SmsOp};
+use zima_connect_net::{
+    AdminOp, Cap, Event, Format, Node, NodeConfig, Picture, RemoteInput, SmsOp,
+};
 
 static RT: OnceLock<Runtime> = OnceLock::new();
 static NODE: OnceLock<Node> = OnceLock::new();
@@ -256,6 +258,11 @@ async fn dispatch(method: &str, args_json: &str) -> anyhow::Result<Value> {
             n.files_reply(a.call_id, a.value.unwrap_or(Value::Null))?;
             Value::Null
         }
+        // Sharing the screen was turned off.
+        "screen_end" => {
+            n.screen_end();
+            Value::Null
+        }
         // The phone answers a request about its screen.
         "screen_reply" => {
             n.screen_reply(a.call_id, a.value.unwrap_or(Value::Null))?;
@@ -366,6 +373,42 @@ pub extern "system" fn Java_dev_zimaconnect_Native_call(
     let r = std::panic::catch_unwind(|| call(&m, &a))
         .unwrap_or_else(|_| json!({ "err": "internal error" }).to_string());
     out(&mut env, &r)
+}
+
+/// The next picture of the phone's screen. Returns what the viewers need from the encoder: the
+/// bitrate in the lower 32 bits (0 = nobody watches), above them 1 for "a key frame now".
+pub fn screen_picture(p: Picture) -> i64 {
+    let Ok(n) = node() else { return 0 };
+    let w = n.screen_picture(p);
+    w.bitrate.unwrap_or(0) as i64 | (w.key as i64) << 32
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_zimaconnect_Native_screenPicture(
+    mut env: JNIEnv,
+    _class: JClass,
+    data: JByteArray,
+    key: jboolean,
+    ts: jlong,
+    codec: JString,
+    width: jint,
+    height: jint,
+) -> jlong {
+    let codec = get(&mut env, &codec);
+    let Ok(data) = env.convert_byte_array(&data) else {
+        return 0;
+    };
+    let p = Picture {
+        key: key != 0,
+        ts: ts.max(0) as u64,
+        data,
+        format: Format {
+            codec,
+            width: width.max(0) as u32,
+            height: height.max(0) as u32,
+        },
+    };
+    std::panic::catch_unwind(|| screen_picture(p)).unwrap_or(0)
 }
 
 #[no_mangle]

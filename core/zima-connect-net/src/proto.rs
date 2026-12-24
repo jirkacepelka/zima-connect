@@ -57,6 +57,8 @@ pub enum ScreenOp {
     Video {
         after: i64,
     },
+    /// The same as one continuous stream, see `screen.rs`. Needs "screen_stream".
+    Watch,
     Tap {
         x: f32,
         y: f32,
@@ -138,6 +140,8 @@ const FEATURES: &[&str] = &[
     "push",
     // Pieces of files as raw bytes after the answer ([`FilesOp::Read`]).
     "raw_files",
+    // The screen as a continuous stream ([`ScreenOp::Watch`]).
+    "screen_stream",
 ];
 
 /// What another device said about its version, see [`crate::Node::about`].

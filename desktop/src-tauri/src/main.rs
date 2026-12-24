@@ -377,6 +377,8 @@ fn main() {
             commands::sms_send,
             commands::phone_op,
             commands::screen_op,
+            commands::screen_watch,
+            commands::screen_unwatch,
             commands::clipboard_text,
             commands::open_screen_window,
             commands::files_list,

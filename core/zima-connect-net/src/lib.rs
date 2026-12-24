@@ -27,6 +27,7 @@ mod queue;
 pub mod quickshare;
 mod receiving;
 pub mod safefile;
+mod screen;
 mod seal;
 mod serving;
 mod shelf;
@@ -57,6 +58,7 @@ use mailbox::{Item, Kind, Mailbox, Payload};
 use proto::{parse, read_frame_within, write_introduced, write_msg, Request, Response};
 pub use proto::{About, Code, FilesOp, PhoneOp, Refused, RemoteInput, ScreenOp, SmsOp};
 use receiving::Receiving;
+pub use screen::{Format, Picture, Watching, Wish};
 pub use shelf::{Audience, ShelfItem};
 pub use store::Peer;
 use store::Store;
@@ -373,6 +375,8 @@ struct Inner {
     backoff: Mutex<Backoff>,
     /// Queued items that were.
     delivered: Mutex<delivered::Delivered>,
+    /// This device's screen for its viewers.
+    screen: screen::Feed,
     /// One look into the queue at a time, or an item could be taken twice.
     pulling: tokio::sync::Mutex<()>,
     links: Links,
@@ -481,6 +485,7 @@ impl Node {
                 relay_applied: Mutex::new(None),
                 backoff: Mutex::new(Backoff::default()),
                 delivered: Mutex::new(delivered),
+                screen: screen::Feed::default(),
                 pulling: tokio::sync::Mutex::new(()),
                 links: Links::default(),
                 wake: tokio::sync::Notify::new(),
@@ -780,6 +785,21 @@ impl Node {
                 self.keep(link);
             }
             write_introduced(&mut send, &resp).await?;
+        }
+        let watch = matches!(
+            req,
+            Request::Screen {
+                op: ScreenOp::Watch
+            }
+        );
+        if watch && !matches!(resp, Response::Err { .. }) {
+            // However it ends, the viewer sees the end of the stream.
+            let r = self.show_screen(&mut send, &mut recv, &remote).await;
+            let _ = send.finish();
+            return r.or_else(|e| match link.conn.close_reason() {
+                Some(_) => Err(e),
+                None => Ok(()), // the viewer had enough
+            });
         }
         if let Some(a) = stream_after {
             let mut f = tokio::fs::File::open(a.path).await?;

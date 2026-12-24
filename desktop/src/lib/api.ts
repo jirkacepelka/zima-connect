@@ -1,7 +1,7 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 
 export type Delivery = 'delivered' | 'queued';
-export type ScreenOp = { op: 'status' } | { op: 'ask' } | { op: 'video'; after: number } | { op: 'tap'; x: number; y: number } | { op: 'hold'; x: number; y: number } | { op: 'swipe'; x1: number; y1: number; x2: number; y2: number; ms: number } | { op: 'key'; name: 'back' | 'home' | 'recents' | 'notifications' };
+export type ScreenOp = { op: 'status' } | { op: 'ask' } | { op: 'tap'; x: number; y: number } | { op: 'hold'; x: number; y: number } | { op: 'swipe'; x1: number; y1: number; x2: number; y2: number; ms: number } | { op: 'key'; name: 'back' | 'home' | 'recents' | 'notifications' };
 export type PhoneOp = { op: 'dial'; number: string } | { op: 'answer' } | { op: 'decline' } | { op: 'hang_up' } | { op: 'mute'; on: boolean } | { op: 'state' };
 export type Cap = 'files' | 'clipboard' | 'notifications' | 'ring' | 'calls' | 'remote' | 'status' | 'sms' | 'screen' | 'storage';
 export const CAPS: { id: Cap; label: string; hint: string }[] = [
@@ -47,6 +47,7 @@ export type ShelfItem = {
   created: number;
   mine: boolean;
 };
+export type ScreenPicture = { key: boolean; ts: number; width: number; height: number; codec: string; data: Uint8Array };
 export type UpdateInfo = {
   current: string;
   latest: string;
@@ -140,6 +141,24 @@ export const api = {
   filesExplorer: (peerId: string) => invoke<void>('files_explorer', { peerId }),
   clipboardText: () => invoke<string>('clipboard_text'),
   openScreen: (peerId: string, name: string) => invoke<void>('open_screen_window', { peerId, name }),
+  /** Every picture of a phone's screen, until it ends. */
+  screenWatch: (peerId: string, onpicture: (p: ScreenPicture) => void) => {
+    const pictures = new Channel<ArrayBuffer>();
+    pictures.onmessage = (b) => {
+      const v = new DataView(b);
+      const n = v.getUint8(13);
+      onpicture({
+        key: v.getUint8(0) === 1,
+        ts: Number(v.getBigUint64(1, true)),
+        width: v.getUint16(9, true),
+        height: v.getUint16(11, true),
+        codec: new TextDecoder().decode(new Uint8Array(b, 14, n)),
+        data: new Uint8Array(b, 14 + n)
+      });
+    };
+    return invoke<void>('screen_watch', { peerId, pictures });
+  },
+  screenUnwatch: () => invoke<void>('screen_unwatch'),
   screenOp: (peerId: string, op: ScreenOp) => invoke<unknown>('screen_op', { peerId, op }),
   phoneOp: (peerId: string, op: PhoneOp) => invoke<unknown>('phone_op', { peerId, op }),
   lsPeers: () => invoke<LsPeer[]>('ls_peers'),

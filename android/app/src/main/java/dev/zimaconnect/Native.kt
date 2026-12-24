@@ -13,6 +13,9 @@ object Native {
     @JvmStatic external fun call(method: String, args: String): String
 
     @JvmStatic external fun nextEvent(timeoutMs: Long): String
+
+    /** The next picture of the screen. Lower 32 bits: the bitrate the viewers need (0 = nobody); bit 32: a key frame, now. */
+    @JvmStatic external fun screenPicture(data: ByteArray, key: Boolean, ts: Long, codec: String, width: Int, height: Int): Long
 }
 
 class ApiException(message: String) : Exception(message)

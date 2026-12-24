@@ -1,12 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Icon from '$lib/Icon.svelte';
-  import { api, errText } from '$lib/api';
+  import { api, errText, type ScreenPicture } from '$lib/api';
 
   let { peerId, name, say }: { peerId: string; name: string; say: (t: string, err?: boolean) => void } = $props();
 
-  type Chunk = { seq: number; key: boolean; ts: number; data: string };
-  type Video = { frames?: Chunk[]; codec?: string; width?: number; height?: number };
   let problem = $state('');
   let control = $state(false);
   let ratio = $state(9 / 19.5);
@@ -15,22 +13,22 @@
   let waiting = $state(false);
 
   // H.264 from the phone, decoded by the system (WebCodecs) and drawn at once.
-  // The next request goes out as soon as the last one is answered, so the video keeps flowing.
+  // They come as one stream; the phone adapts the quality to the line by itself.
   onMount(() => {
     let alive = true;
     let decoder: VideoDecoder | null = null;
     let cfg = '';
-    let after = -1;
+    let whole = false; // the last pictures were decoded without a gap
     let shown = 0;
     const timer = setInterval(() => {
       fps = shown;
       shown = 0;
     }, 1000);
-    const bytes = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     function decoderFor(codec: string) {
       if (decoder && decoder.state !== 'closed' && cfg === codec) return decoder;
       decoder?.close();
       cfg = codec;
+      whole = false;
       decoder = new VideoDecoder({
         output: (f) => {
           if (canvas) {
@@ -43,12 +41,24 @@
         },
         error: (e) => {
           problem = 'Could not play the video: ' + e.message;
-          after = -1;
+          whole = false;
           decoder = null;
         }
       });
       decoder.configure({ codec, optimizeForLatency: true, avc: { format: 'annexb' } } as VideoDecoderConfig);
       return decoder;
+    }
+    function show(p: ScreenPicture) {
+      if (!alive) return;
+      problem = '';
+      waiting = false;
+      if (p.width && p.height) ratio = p.width / p.height;
+      const d = decoderFor(p.codec);
+      // Too far behind: wait for the next complete picture.
+      if (d.decodeQueueSize > 6) whole = false;
+      if (!p.key && !whole) return;
+      whole = true;
+      d.decode(new EncodedVideoChunk({ type: p.key ? 'key' : 'delta', timestamp: p.ts, data: p.data }));
     }
     (async () => {
       if (typeof VideoDecoder === 'undefined') {
@@ -68,25 +78,18 @@
       }
       while (alive) {
         try {
-          const v = (await api.screenOp(peerId, { op: 'video', after })) as Video;
-          problem = '';
-          waiting = false;
-          if (v.width && v.height) ratio = v.width / v.height;
-          for (const f of v.frames ?? []) {
-            const d = decoderFor(v.codec ?? 'avc1.42001f');
-            if (d.decodeQueueSize > 6 && !f.key) continue; // too far behind: wait for the next key frame
-            d.decode(new EncodedVideoChunk({ type: f.key ? 'key' : 'delta', timestamp: f.ts, data: bytes(f.data) }));
-            after = f.seq;
-          }
+          await api.screenWatch(peerId, show);
+          if (alive) problem = 'The phone stopped sharing its screen.';
         } catch (e) {
           problem = waiting ? 'Waiting for you to allow it on the phone…' : errText(e);
-          after = -1;
-          await new Promise((r) => setTimeout(r, 1500));
         }
+        whole = false;
+        if (alive) await new Promise((r) => setTimeout(r, 1500));
       }
     })();
     return () => {
       alive = false;
+      api.screenUnwatch().catch(() => {});
       clearInterval(timer);
       decoder?.close();
     };
