@@ -120,8 +120,6 @@ impl Node {
         )
     }
 
-    // -- contacts and authorisation ------------------------------------------
-
     /// Server dashboard: everything on the shelf.
     pub fn hub_shelf(&self) -> Option<Vec<ShelfItem>> {
         self.inner.shelf.as_ref().map(|s| s.all())
