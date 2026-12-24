@@ -118,6 +118,8 @@ object Updater {
     /** Download, verify and hand the APK to the system installer (it asks once to confirm). */
     suspend fun install(ctx: Context, info: Info) {
         if (!info.url.startsWith(DOWNLOAD_PREFIX)) throw ApiException("unexpected download address")
+        val want = info.sha256?.takeIf { it.matches(Regex("[0-9a-fA-F]{64}")) }
+            ?: throw ApiException("The release has no checksum, so it cannot be verified. Update cancelled")
         if (!ctx.packageManager.canRequestPackageInstalls()) {
             ctx.startActivity(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}"))
@@ -150,7 +152,7 @@ object Updater {
                     }
                 }
                 val got = md.digest().joinToString("") { "%02x".format(it) }
-                if (info.sha256 != null && !got.equals(info.sha256, ignoreCase = true)) {
+                if (!got.equals(want, ignoreCase = true)) {
                     file.delete()
                     throw ApiException("The download does not match its checksum, update cancelled")
                 }

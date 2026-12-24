@@ -105,12 +105,21 @@ pub async fn check(current: &str) -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
+/// The checksum the download must have. Without one nothing is downloaded, let alone installed.
+fn checksum(info: &UpdateInfo) -> Result<&str, String> {
+    match info.sha256.as_deref() {
+        Some(s) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(s),
+        _ => Err("the release has no checksum, so it cannot be verified. Update cancelled".into()),
+    }
+}
+
 /// Download `info.url` into a temp file, reporting progress, and verify its checksum.
 async fn download(app: &AppHandle, info: &UpdateInfo) -> Result<PathBuf, String> {
     use futures_util::StreamExt;
     if !info.url.starts_with("https://github.com/jirkacepelka/zima-connect/") {
         return Err("unexpected download address".into());
     }
+    let want = checksum(info)?;
     let dir = std::env::temp_dir().join("zima-connect-update");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(&info.name);
@@ -141,13 +150,11 @@ async fn download(app: &AppHandle, info: &UpdateInfo) -> Result<PathBuf, String>
     file.flush().map_err(|e| e.to_string())?;
     drop(file);
     let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    match &info.sha256 {
-        Some(want) if !want.eq_ignore_ascii_case(&got) => {
-            let _ = std::fs::remove_file(&path);
-            Err("the downloaded file does not match its checksum, update cancelled".into())
-        }
-        _ => Ok(path),
+    if !want.eq_ignore_ascii_case(&got) {
+        let _ = std::fs::remove_file(&path);
+        return Err("the downloaded file does not match its checksum, update cancelled".into());
     }
+    Ok(path)
 }
 
 /// Download, install and restart into the new version.
@@ -184,4 +191,29 @@ pub async fn install(app: AppHandle, info: UpdateInfo) -> Result<(), String> {
     let _ = std::fs::remove_file(&path);
     app.exit(0);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_release_without_a_checksum_is_not_installed() {
+        let with = |sha256: Option<&str>| UpdateInfo {
+            current: "1".into(),
+            latest: "2".into(),
+            notes: String::new(),
+            size: 1,
+            name: "x".into(),
+            url: "https://github.com/jirkacepelka/zima-connect/x".into(),
+            sha256: sha256.map(str::to_string),
+            can_install: true,
+            page: String::new(),
+        };
+        let good = "0123456789abcdefABCDEF".repeat(3)[..64].to_string();
+        assert_eq!(checksum(&with(Some(&good))).unwrap(), good);
+        for bad in [None, Some(""), Some("null"), Some(&good[1..])] {
+            assert!(checksum(&with(bad)).unwrap_err().contains("no checksum"), "{bad:?}");
+        }
+    }
 }
