@@ -3,6 +3,10 @@
 Connects your computers and phones: files, clipboard, notifications, calls and texts, remote
 control. At home and away, with your own server or without one.
 
+It is also a toolkit: everything between devices, including LocalSend and Quick Share, is one Rust
+library that distributions and other apps can build on. See
+[Building on Zima Connect](docs/implementing.md).
+
 ## How it works
 
 Devices talk **directly to each other**, encrypted end to end. There is no account and no port to
@@ -23,17 +27,21 @@ The server adds:
 | | Windows, Linux | Android |
 |---|---|---|
 | Send files, texts, links | yes | yes |
+| Copy received texts by itself | own devices, when turned on | own devices, when turned on |
 | Receive while off (with a server) | yes | yes |
 | Ring to find a device | yes | yes |
 | Notifications of the phone | shows them | sends them |
 | Calls and text messages of the phone | dial, answer, read, write | provides them |
-| Screen of the phone | view and control | provides it |
+| Screen of the phone | view and control, quality follows the line | provides it |
 | Files of another device as a folder | yes | provides them |
 | Touchpad, keyboard, media keys | is controlled | controls |
 | LocalSend | send and receive | send and receive |
 | Quick Share | send and receive | no |
 
 LocalSend and Quick Share see a device only for ten minutes after you ask for it.
+
+There is no app for macOS and iOS yet. What is ready for one and what these systems allow is in
+[Building on Zima Connect](docs/implementing.md).
 
 ## Parts
 
@@ -73,6 +81,19 @@ npm run tauri build
 
 The Android app needs the native library first, see `.github/workflows/release.yml`.
 
+### Contributing
+
+Before a pull request, run in `core`:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all
+```
+
+What to keep in mind so that older versions keep working is in
+[Staying compatible](docs/implementing.md#staying-compatible).
+
 ## Security
 
 - Connections between devices: QUIC with TLS 1.3. Both sides prove their key, so nobody in between,
@@ -81,7 +102,8 @@ The Android app needs the native library first, see `.github/workflows/release.y
   the sender.
 - The list of people and devices is signed by the server; devices check it with the key they learned
   when joining.
-- Password of the dashboard: Argon2id, with growing waits after wrong attempts.
+- Password of the dashboard: Argon2id, with growing waits after wrong attempts. A sign-in lasts 30
+  days; changing the password ends all others.
 - Keys are ordinary files in the app's own data folder, readable by your user account.
 
 ## License
