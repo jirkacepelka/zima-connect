@@ -401,9 +401,10 @@ impl Node {
     pub async fn start(mut cfg: NodeConfig) -> Result<Node> {
         tokio::fs::create_dir_all(&cfg.data_dir).await?;
         // A name the user chose earlier wins over the default one.
-        if let Ok(n) = std::fs::read_to_string(cfg.data_dir.join("device_name")) {
-            if !n.trim().is_empty() {
-                cfg.device_name = n.trim().to_string();
+        if let Ok(Some(n)) = safefile::read(&cfg.data_dir.join("device_name")) {
+            let n = String::from_utf8_lossy(&n).trim().to_string();
+            if !n.is_empty() {
+                cfg.device_name = n;
             }
         }
         tokio::fs::create_dir_all(&cfg.download_dir).await?;
@@ -546,7 +547,7 @@ impl Node {
         if n.is_empty() {
             bail!("name cannot be empty");
         }
-        std::fs::write(self.inner.cfg.data_dir.join("device_name"), &n)?;
+        safefile::write(&self.inner.cfg.data_dir.join("device_name"), n.as_bytes())?;
         *self.inner.name.lock().unwrap() = n.clone();
         if let Some(hub) = &self.inner.hub {
             let _ = hub.rename_device(&self.id().to_string(), &n);

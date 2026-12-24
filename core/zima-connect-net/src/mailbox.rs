@@ -96,6 +96,7 @@ impl Mailbox {
     pub fn open(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         crate::receiving::tidy(&dir);
+        crate::receiving::drop_orphans(&dir, std::time::Duration::from_secs(TTL_SECS));
         let m = Self { dir };
         m.prune();
         Ok(m)

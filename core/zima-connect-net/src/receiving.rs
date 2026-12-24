@@ -145,9 +145,44 @@ pub(crate) fn tidy(dir: &Path) {
     }
 }
 
+/// Remove contents (`.bin`) whose description (`.json`) was lost, once they are older than
+/// anything that is kept. Nobody could ask for them, they only take up room.
+pub(crate) fn drop_orphans(dir: &Path, kept_for: Duration) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let age = e.metadata().and_then(|m| m.modified()).map(|t| t.elapsed());
+        if p.extension().is_some_and(|x| x == "bin")
+            && !p.with_extension("json").exists()
+            && matches!(age, Ok(Ok(a)) if a > kept_for)
+        {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contents_without_a_description_go_away() {
+        let d = std::env::temp_dir().join(format!("zc-orphans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(1000);
+        for (n, when) in [
+            ("a.bin", old),
+            ("b.bin", old),
+            ("c.bin", old + Duration::from_secs(990)),
+        ] {
+            let f = std::fs::File::create(d.join(n)).unwrap();
+            f.set_modified(when).unwrap();
+        }
+        std::fs::write(d.join("b.json"), "").unwrap();
+        drop_orphans(&d, Duration::from_secs(500));
+        let there = |n: &str| d.join(n).exists();
+        assert!(!there("a.bin") && there("b.bin") && there("c.bin"));
+    }
 
     #[test]
     fn a_file_that_does_not_fit_is_refused_before_it_starts() {

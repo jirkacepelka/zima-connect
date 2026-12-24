@@ -303,8 +303,10 @@ fn load_or_make_cert(dir: &Path) -> Result<(CertificateDer<'static>, Vec<u8>)> {
     let ck = rcgen::generate_simple_self_signed(vec!["localsend".to_string()])?;
     let cert = ck.cert.der().to_vec();
     let key = ck.signing_key.serialize_der();
-    std::fs::write(&cert_p, &cert)?;
-    std::fs::write(&key_p, &key)?;
+    // The certificate last: it is only used together with the key.
+    let _ = std::fs::remove_file(&cert_p);
+    crate::safefile::write_private(&key_p, &key)?;
+    crate::safefile::write(&cert_p, &cert)?;
     Ok((CertificateDer::from(cert), key))
 }
 
