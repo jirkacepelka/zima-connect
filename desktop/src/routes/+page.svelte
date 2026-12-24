@@ -177,7 +177,10 @@
       .catch(() => {});
     const firstCheck = setTimeout(checkUpdate, 8000);
     const updatePoll = setInterval(checkUpdate, 6 * 3600 * 1000);
-    const poll = setInterval(refresh, 5000);
+    // Nobody looks at a hidden window: then the devices are left alone.
+    const poll = setInterval(() => document.hidden || refresh(), 5000);
+    const shown = () => document.hidden || refresh();
+    document.addEventListener('visibilitychange', shown);
     const tick = setInterval(() => (now = Date.now()), 30000);
     const ringPoll = setInterval(checkRing, 1000);
     let unlisten: (() => void) | null = null;
@@ -207,6 +210,7 @@
       clearTimeout(firstCheck);
       clearInterval(updatePoll);
       clearInterval(poll);
+      document.removeEventListener('visibilitychange', shown);
       clearInterval(tick);
       clearInterval(ringPoll);
       unlisten?.();

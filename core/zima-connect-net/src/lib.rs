@@ -13,6 +13,7 @@
 mod events;
 mod household;
 mod hub;
+mod links;
 pub mod localfs;
 pub mod localsend;
 mod mailbox;
@@ -31,8 +32,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
-use futures_util::FutureExt;
-use iroh::{endpoint::presets, Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
+use iroh::endpoint::{presets, RecvStream, SendStream};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
@@ -41,6 +42,8 @@ pub use events::{next_event, Next};
 pub use household::RelaySetting;
 pub use household::{AdminOp, Cap, Device, Role, Rule, SignedSnapshot, Snapshot, User};
 use hub::{HubCore, Outcome};
+use links::Link;
+use links::Links;
 use mailbox::{Item, Kind, Mailbox, Payload};
 use proto::{parse, read_frame, write_introduced, write_msg, Request, Response};
 pub use proto::{About, Code, FilesOp, PhoneOp, Refused, RemoteInput, ScreenOp, SmsOp};
@@ -355,6 +358,7 @@ struct Inner {
     relay_applied: Mutex<Option<crate::household::RelaySetting>>,
     /// Queued items that could not be taken over yet.
     backoff: Mutex<Backoff>,
+    links: Links,
     /// What the other devices can do, as they last said (see [`Node::about`]).
     abouts: Mutex<HashMap<String, About>>,
     /// Damaged files found at the start (see [`Node::problems`]).
@@ -452,6 +456,7 @@ impl Node {
                 next_call: std::sync::atomic::AtomicU64::new(1),
                 relay_applied: Mutex::new(None),
                 backoff: Mutex::new(Backoff::default()),
+                links: Links::default(),
                 abouts: Mutex::new(HashMap::new()),
                 problems,
             }),
@@ -486,7 +491,14 @@ impl Node {
         let mut g = self.inner.abouts.lock().unwrap();
         match about {
             Some(a) => g.insert(id.to_string(), a),
-            None => g.remove(id),
+            None => {
+                g.remove(id);
+                // It cannot keep a connection (any more).
+                if let Ok(id) = id.parse() {
+                    self.inner.links.close(&id);
+                }
+                None
+            }
         };
     }
 
@@ -1041,7 +1053,11 @@ impl Node {
 
     /// Forget a direct pairing.
     pub fn unpair(&self, id: &str) -> Result<()> {
-        self.inner.store.lock().unwrap().remove(id)
+        self.inner.store.lock().unwrap().remove(id)?;
+        if let Ok(id) = id.parse() {
+            self.inner.links.close(&id);
+        }
+        Ok(())
     }
 
     /// Create a one-time pairing ticket (valid 15 min) to show to another device.
@@ -1500,27 +1516,16 @@ impl Node {
     /// Download a shelf item into `dir` (e.g. a preview cache). Returns the saved path.
     pub async fn shelf_get_in(&self, id: &str, dir: &Path) -> Result<PathBuf> {
         tokio::fs::create_dir_all(dir).await?;
-        let hub = self.hub_addr()?;
-        let conn = tokio::time::timeout(
-            Duration::from_secs(8),
-            self.inner.endpoint.connect(hub, ALPN),
-        )
-        .await
-        .map_err(|_| anyhow!("server unreachable"))?;
-        let conn = ctx(conn)?;
-        let (mut send, mut recv) = ctx(conn.open_bi().await)?;
-        write_introduced(&mut send, &Request::ShelfGet { id: id.to_string() }).await?;
-        ctx(send.finish())?;
-        let item = match self.read_answer(&conn, &mut recv).await? {
-            Response::ShelfItem { item } => item,
-            _ => bail!("unexpected response"),
+        let req = Request::ShelfGet { id: id.to_string() };
+        let (answer, mut recv, _busy) = self.call(self.hub_addr()?, req, None).await?;
+        let Response::ShelfItem { item } = answer else {
+            bail!("unexpected response")
         };
         let path = unique_path(dir, &item.name).await;
         let mut f = tokio::fs::File::create(&path).await?;
         let mut limited = (&mut recv).take(item.size);
         let n = tokio::io::copy(&mut limited, &mut f).await?;
         f.flush().await?;
-        conn.close(0u32.into(), b"done");
         if n != item.size {
             let _ = tokio::fs::remove_file(&path).await;
             bail!("download was interrupted");
@@ -1596,22 +1601,13 @@ impl Node {
     }
 
     async fn fetch_entry(&self, hub: &EndpointAddr, e: &mailbox::Entry) -> Result<()> {
-        let conn = tokio::time::timeout(
-            Duration::from_secs(8),
-            self.inner.endpoint.connect(hub.clone(), ALPN),
-        )
-        .await
-        .map_err(|_| anyhow!("server unreachable"))?;
-        let conn = ctx(conn)?;
-        let (mut send, mut recv) = ctx(conn.open_bi().await)?;
-        write_introduced(&mut send, &Request::Fetch { id: e.id.clone() }).await?;
-        ctx(send.finish())?;
-        let entry = match self.read_answer(&conn, &mut recv).await? {
-            Response::Entry { entry } => entry,
-            _ => bail!("unexpected response"),
+        let req = Request::Fetch { id: e.id.clone() };
+        let (answer, mut recv, busy) = self.call(hub.clone(), req, None).await?;
+        let Response::Entry { entry } = answer else {
+            bail!("unexpected response")
         };
         let result = self.open_entry(&entry, &mut recv).await;
-        conn.close(0u32.into(), b"done");
+        drop(busy);
         // The server deletes its only copy on Ack: only after delivery, or when it can never work.
         let done = match &result {
             Ok(()) => true,
@@ -1758,104 +1754,8 @@ impl Node {
         body: Option<Body>,
     ) -> Result<Response> {
         self.can_send(peer_id, cap)?;
-        let id: EndpointId = peer_id.parse().map_err(|e| anyhow!("bad peer id: {e}"))?;
+        let id = links::peer_id(peer_id)?;
         self.request(EndpointAddr::from(id), req, body).await
-    }
-
-    async fn request(
-        &self,
-        addr: EndpointAddr,
-        req: Request,
-        body: Option<Body>,
-    ) -> Result<Response> {
-        let conn = tokio::time::timeout(
-            Duration::from_secs(8),
-            self.inner.endpoint.connect(addr, ALPN),
-        )
-        .await
-        .map_err(|_| anyhow::Error::new(Unreachable("timeout".into())))?;
-        let conn = conn.map_err(|e| anyhow::Error::new(Unreachable(e.to_string())))?;
-        let (mut send, mut recv) = ctx(conn.open_bi().await)?;
-        write_introduced(&mut send, &req).await?;
-        // The other side may answer (and stop listening) before it has everything.
-        match Self::send_body(&mut send, body).await {
-            Ok(()) => ctx(send.finish())?,
-            Err(e) => {
-                let stopped = send.stopped().now_or_never();
-                if !matches!(stopped, Some(Ok(Some(_)))) {
-                    return Err(e);
-                }
-            }
-        }
-        let resp = self.read_answer(&conn, &mut recv).await?;
-        conn.close(0u32.into(), b"done");
-        Ok(resp)
-    }
-
-    async fn send_body(send: &mut iroh::endpoint::SendStream, body: Option<Body>) -> Result<()> {
-        match body {
-            Some(Body::Plain(mut file, len)) => {
-                let copied = tokio::io::copy(&mut file, send).await?;
-                if copied != len {
-                    bail!("file changed while sending");
-                }
-            }
-            Some(Body::Sealed {
-                mut file,
-                size,
-                mut sealer,
-            }) => {
-                send.write_all(&sealer.header).await?;
-                let mut remaining = size;
-                let mut buf = vec![0u8; seal::CHUNK];
-                loop {
-                    let n = remaining.min(seal::CHUNK as u64) as usize;
-                    file.read_exact(&mut buf[..n]).await?;
-                    remaining -= n as u64;
-                    let last = remaining == 0;
-                    send.write_all(&sealer.seal(&buf[..n], last)?).await?;
-                    if last {
-                        break;
-                    }
-                }
-            }
-            None => {}
-        }
-        Ok(())
-    }
-
-    /// Read the answer to a request, and what the other side can do.
-    async fn read_answer(
-        &self,
-        conn: &iroh::endpoint::Connection,
-        recv: &mut iroh::endpoint::RecvStream,
-    ) -> Result<Response> {
-        use iroh::endpoint::ConnectionError::ApplicationClosed;
-        let id = conn.remote_id().to_string();
-        let frame = match read_frame(recv).await {
-            Ok(f) => f,
-            // Versions up to 0.5.5 hang up when they do not know the request.
-            Err(e)
-                if self.about(&id).is_none()
-                    && (matches!(conn.close_reason(), Some(ApplicationClosed(_)))
-                        || e.downcast_ref::<std::io::Error>()
-                            .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)) =>
-            {
-                bail!(
-                    "the other device ended the connection without an answer. \
-                     It may have an older version of Zima Connect"
-                )
-            }
-            Err(e) => return Err(e),
-        };
-        let Some(resp) = parse(&frame)? else {
-            bail!("the other device has a newer version of Zima Connect. Update this one")
-        };
-        if let Response::Err { message, code } = resp {
-            return Err(Refused { code, message }.into());
-        }
-        self.learn(&id, About::of(&frame));
-        Ok(resp)
     }
 
     fn spawn_accept_loop(&self) {
@@ -1891,9 +1791,19 @@ impl Node {
     }
 
     async fn handle_incoming(&self, incoming: iroh::endpoint::Incoming) -> Result<()> {
-        let conn = ctx(incoming.await)?;
-        let remote = conn.remote_id().to_string();
-        let (mut send, mut recv) = ctx(conn.accept_bi().await)?;
+        let link = Link::new(ctx(incoming.await)?, false);
+        self.serve(&link).await;
+        Ok(())
+    }
+
+    /// Answer one request.
+    async fn handle_stream(
+        &self,
+        link: &Arc<Link>,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        let remote = link.conn.remote_id().to_string();
         let frame = read_frame(&mut recv).await?;
         let Some(req) = parse::<Request>(&frame)? else {
             // Data may follow that nobody here can use.
@@ -1903,9 +1813,7 @@ impl Node {
                 self.device_name()
             );
             write_msg(&mut send, &Response::refuse(Code::UnknownRequest, message)).await?;
-            ctx(send.finish())?;
-            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-            return Ok(());
+            return ctx(send.finish());
         };
 
         let mut stream_after: Option<PathBuf> = None;
@@ -1977,17 +1885,20 @@ impl Node {
         if matches!(resp, Response::Err { .. }) {
             write_msg(&mut send, &resp).await?;
         } else {
-            self.learn(&remote, About::of(&frame));
+            let about = About::of(&frame);
+            let keep = about.as_ref().is_some_and(|a| a.can("keep"));
+            self.learn(&remote, about);
+            link.touch();
+            if keep {
+                self.keep(link);
+            }
             write_introduced(&mut send, &resp).await?;
         }
         if let Some(p) = stream_after {
             let mut f = tokio::fs::File::open(p).await?;
             tokio::io::copy(&mut f, &mut send).await?;
         }
-        ctx(send.finish())?;
-        // Let the peer read the reply before we drop the connection.
-        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-        Ok(())
+        ctx(send.finish())
     }
 
     async fn handle_mailbox_request<R: tokio::io::AsyncRead + Unpin>(

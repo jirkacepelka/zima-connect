@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use futures_util::future::join_all;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -45,22 +44,16 @@ pub fn get_identity(state: State<'_, SharedState>) -> Identity {
     }
 }
 
-/// Everyone this device can talk to, with live reachability (parallel ping, 3 s budget each).
+/// Everyone this device can talk to, and who of them is online (known from the open connections).
 #[tauri::command]
 pub async fn get_contacts(state: State<'_, SharedState>) -> Result<Vec<ContactView>, String> {
-    let futs = state.node.contacts().into_iter().map(|c| {
-        let node = state.node.clone();
-        let battery = state.batteries.lock().unwrap().get(&c.id).copied();
-        async move {
-            let r = tokio::time::timeout(Duration::from_secs(3), node.ping(&c.id)).await;
-            let rtt = match r {
-                Ok(Ok(d)) => Some(d.as_millis() as u64),
-                _ => None,
-            };
-            ContactView { contact: c, online: rtt.is_some(), rtt_ms: rtt, battery }
-        }
-    });
-    Ok(join_all(futs).await)
+    let online = state.node.online().await;
+    let batteries = state.batteries.lock().unwrap().clone();
+    let view = |c: Contact| {
+        let rtt_ms = online.get(&c.id).copied();
+        ContactView { online: rtt_ms.is_some(), rtt_ms, battery: batteries.get(&c.id).copied(), contact: c }
+    };
+    Ok(state.node.contacts().into_iter().map(view).collect())
 }
 
 /// Open a web page in the default browser (https only).

@@ -136,3 +136,47 @@ pub async fn join(hub: &Endpoint, node: &Node) {
     let (joined, _) = tokio::join!(node.join(&code, None), answer(hub, reply));
     joined.unwrap();
 }
+
+/// What a [`Server`] saw.
+#[derive(Default)]
+pub struct Seen {
+    pub connections: std::sync::atomic::AtomicUsize,
+    pub open: std::sync::Mutex<Vec<Connection>>,
+    pub requests: std::sync::Mutex<Vec<Value>>,
+}
+
+impl Seen {
+    pub fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Answer every request with `reply(request)`, any number of them on one connection.
+pub fn serve(ep: &Endpoint, reply: fn(&Value) -> Value) -> std::sync::Arc<Seen> {
+    let seen = std::sync::Arc::new(Seen::default());
+    let (ep, s) = (ep.clone(), seen.clone());
+    tokio::spawn(async move {
+        while let Some(i) = ep.accept().await {
+            let Ok(conn) = i.await else { continue };
+            s.connections
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            s.open.lock().unwrap().push(conn.clone());
+            let s = s.clone();
+            tokio::spawn(async move {
+                while let Ok((mut w, mut r)) = conn.accept_bi().await {
+                    let s = s.clone();
+                    tokio::spawn(async move {
+                        let Some(req) = read(&mut r).await else {
+                            return;
+                        };
+                        let a = reply(&req);
+                        s.requests.lock().unwrap().push(req);
+                        write(&mut w, &a).await;
+                        let _ = w.finish();
+                    });
+                }
+            });
+        }
+    });
+    seen
+}

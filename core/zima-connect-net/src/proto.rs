@@ -128,6 +128,8 @@ const LEVEL: u32 = 2;
 const FEATURES: &[&str] = &[
     // An unknown request is answered with an error instead of a closed connection.
     "unknown_reply",
+    // Any number of requests on one connection, from both sides.
+    "keep",
 ];
 
 /// What another device said about its version, see [`crate::Node::about`].
