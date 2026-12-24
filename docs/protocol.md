@@ -1,76 +1,62 @@
-# Zima Connect Wire Protocol Specification
+# Protocol
 
-Version: 1.0  
-Encoding: MessagePack (binary payloads) & JSON (WebSocket control stream)  
-Encryption: X25519 + AES-256-GCM + Ed25519 (End-to-End)
+The source of truth is `core/zima-connect-net/src/proto.rs`. This page is the overview.
 
----
+## Connections
 
-## 1. Overview
+[iroh](https://www.iroh.computer/) connects devices by their public key (Ed25519), over QUIC with
+TLS 1.3. The application protocol is `zima-connect/1`. Devices on one network find each other with
+mDNS; elsewhere iroh tries a direct path and falls back to a relay.
 
-The Zima Connect protocol operates over a persistent WebSocket connection between client devices and the self-hosted ZimaOS server.
+Devices that announce `keep` hold one connection for all requests while the app is in use. Older
+ones (up to 0.5.5) open a connection for each request.
 
-- **Clients** initiate connections to the server via TLS (WSS / HTTPS).
-- **Server** acts as a semi-trusted relay and store-and-forward queue.
-- **Payloads** between peers are encrypted end-to-end; the server cannot decrypt the content of envelopes.
+## Messages
 
----
+Each request has its own two-way stream:
 
-## 2. Envelope Specification
+1. the request: length (4 bytes, big endian, at most 4 MB) and JSON with the field `t`,
+2. for some requests, raw data right after it (`file`, `shelf_put`, `deposit` of a file),
+3. the answer in the same form, for some requests followed by raw data (`shelf_get`, `fetch`).
 
-Every packet passed through the network follows the MessagePack/JSON envelope schema:
+A request has to keep arriving: ten seconds without data end it. Raw data has no time limit.
 
-```json
-{
-  "version": 1,
-  "id": "018f4a38-7299-7811-9a4f-56191bca7201",
-  "from": "a8f3b2019c4d5e6f...",
-  "to": "b90123ef456a7b8c...",
-  "type": "clipboard.sync",
-  "timestamp": 1731245900123,
-  "ttl": 172800,
-  "encrypted": true,
-  "payload": "<bytes>",
-  "signature": "<64-byte Ed25519 signature>"
-}
-```
+| Between devices | |
+|---|---|
+| `pair` | pair two devices with a code, no server needed |
+| `ping`, `battery` | is it there, how is it |
+| `clipboard`, `open_url`, `notify`, `file` | send something |
+| `ring`, `ring_stop` | find a device |
+| `remote` | touchpad, keyboard, media keys |
+| `sms`, `sms_push`, `phone`, `phone_push` | texts and calls of a phone |
+| `files`, `screen` | files and screen another device shares |
 
-### Fields:
-- `version` (`u8`): Protocol version (currently `1`).
-- `id` (`UUIDv7`): Timestamp-sortable UUID v7.
-- `from` (`DeviceID`): Hex-encoded SHA-256 hash of sender's X25519 public key.
-- `to` (`DeviceID`): Hex-encoded SHA-256 hash of recipient's X25519 public key.
-- `type` (`String`): Plugin message type identifier (e.g., `clipboard.sync`, `file.offer`, `notification.post`).
-- `timestamp` (`i64`): Unix millisecond timestamp.
-- `ttl` (`u32`): Time-to-live in seconds before server discards staged envelope. `0` = default (48h).
-- `encrypted` (`bool`): Whether `payload` is encrypted with the recipient's session key.
-- `payload` (`bytes`): Serialized plugin data or ciphertext.
-- `signature` (`bytes`): Ed25519 signature of the envelope header and ciphertext.
+| To the server | |
+|---|---|
+| `join`, `leave`, `rename`, `color` | membership |
+| `sync` | the signed list of people, devices and rules, if it changed |
+| `admin` | changes by a person who may manage the household |
+| `shelf_put`, `shelf_list`, `shelf_get`, `shelf_delete` | the personal shelf |
+| `deposit`, `inbox`, `fetch`, `ack` | the queue for devices that are off |
 
----
+`changed` goes from the server to devices that announce `push`: something new, come and look.
 
-## 3. Pairing Flow & Key Exchange
+## Versions
 
-1. **Initiation**: Device A requests pairing with Device B via the server or by scanning a QR code.
-2. **ECDH**: Both devices generate ephemeral X25519 keypairs.
-3. **SAS Verification**:
-   - Both devices derive a Shared Secret: `shared_secret = X25519(sk_A, pk_B)`
-   - HKDF-SHA256 expands the shared secret into:
-     - `session_key` (32 bytes AES-256-GCM)
-     - `sas_code` (6-digit decimal PIN displayed to the user)
-4. **Approval**: User verifies that both devices display identical 6-digit PINs and approves.
-5. **Storage**: Both devices save each other's long-term identity public key in OS Keyring / Android Keystore.
+Unknown fields are skipped. Every answer may carry `about` with the level and the features (`can`)
+of its sender; a new kind of request goes only to a device that announced it. An unknown request
+is answered with an error with the code `unknown_request`. Errors have a `code` for programs and a
+`message` for people.
 
----
+## Who may do what
 
-## 4. File Transfer Protocol
+A device answers only devices it is paired with or that are in the same household, and in a
+household only what the rules between the two people allow. Everybody else may only `pair` or, on a
+server, `join`, both with a valid code.
 
-1. **Offer**: Sender calculates file BLAKE3 checksum, encrypts file in 4MB chunks using recipient's session key.
-2. **Staging Upload**:
-   - `POST /api/v1/files/upload`
-   - Server stores ciphertext in `/DATA/AppData/zima-connect/data/staging/<ref_id>`.
-3. **Notification**: Sender emits `file.offer` envelope over WebSocket with `ref_id`, `filename`, `size`, `checksum`.
-4. **Download**:
-   - If recipient is online, it downloads immediately via `GET /api/v1/files/<ref_id>/download`.
-   - If recipient is offline, the server holds the file until reconnect (up to 48 hours).
-   - Once recipient acknowledges successful receipt, the server deletes the file from staging.
+## Queue
+
+An item is encrypted for the receiving device (ephemeral X25519, HKDF-SHA256, AES-256-GCM; files in
+64 KiB pieces) and signed by the sender together with sender, receiver and kind. The server sees
+those, the size and the time. It keeps an item for two days. The receiver checks the signature and
+the rules, remembers what it already took over, and confirms with `ack` only after saving.

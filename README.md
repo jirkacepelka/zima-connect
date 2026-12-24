@@ -1,66 +1,69 @@
-# 🔗 Zima Connect
+# Zima Connect
 
-**Modern device connectivity platform** — a self-hosted alternative to KDE Connect with Peer-to-Server-to-Peer architecture.
+Connects your computers and phones: files, clipboard, notifications, calls and texts, remote
+control. At home and away, with your own server or without one.
 
-> Your devices. Your server. Your data.
+## How it works
 
-## ✨ Key Features
+Devices talk **directly to each other**, encrypted end to end. There is no account and no port to
+open. Each device has its own key; the path is found automatically: the home network first, a direct
+connection over the internet when both sides allow it, otherwise a relay that passes on encrypted
+data it cannot read.
 
-- **Works across networks** — no need for devices to be on the same WiFi
-- **Offline delivery** — server holds files and messages until the target device comes online
-- **End-to-end encrypted** — the server relays but cannot read your data
-- **Self-hosted** — runs on your ZimaOS device, no cloud dependency
-- **Plugin architecture** — clipboard sync, file transfer, notifications, media control, and more
+The household server is **optional**. Two devices can be paired with a code and need nothing else.
+The server adds:
 
-## 🏗️ Architecture
+- one list of people and devices, with rules for who may do what to whom,
+- a queue for things sent to a device that is off (kept for two days, encrypted for that device),
+- a personal shelf for files (**not** encrypted: whoever manages the server can read it),
+- optionally your own relay, when the server has a public address.
 
-```
-┌─────────────┐     ┌──────────────────┐     ┌─────────────┐
-│  📱 Android  │◄───►│  🖥️ ZimaOS Server │◄───►│  🖥️ Desktop  │
-│  (Kotlin)   │     │  (Go + SQLite)   │     │  (Tauri 2)  │
-└─────────────┘     └──────────────────┘     └─────────────┘
-        │                    │                       │
-        └────────────────────┼───────────────────────┘
-                     Rust Core Library
-                  (Crypto + Protocol)
-```
+## What it does
 
-## 📦 Components
+| | Windows, Linux | Android |
+|---|---|---|
+| Send files, texts, links | yes | yes |
+| Receive while off (with a server) | yes | yes |
+| Ring to find a device | yes | yes |
+| Notifications of the phone | shows them | sends them |
+| Calls and text messages of the phone | dial, answer, read, write | provides them |
+| Screen of the phone | view and control | provides it |
+| Files of another device as a folder | yes | provides them |
+| Touchpad, keyboard, media keys | is controlled | controls |
+| LocalSend | send and receive | send and receive |
+| Quick Share | send and receive | no |
 
-| Component | Technology | Directory |
-|-----------|-----------|-----------|
-| **Core Library** | Rust (crypto, protocol, serialization) | `core/` |
-| **Server** | Go (Fiber, WebSocket, SQLite) | `server/` |
-| **Desktop App** | Tauri 2.0 + SvelteKit | `desktop/` |
-| **Android App** | Kotlin + Jetpack Compose | `android/` |
-| **Web Dashboard** | SvelteKit | `dashboard/` |
+LocalSend and Quick Share see a device only for ten minutes after you ask for it.
 
-## 🔌 Plugins
+## Parts
 
-| Plugin | Description | Status |
-|--------|-------------|--------|
-| Clipboard Sync | Bidirectional clipboard sharing | 🚧 |
-| File Transfer | Send files with offline queuing | 🚧 |
-| Notification Mirror | Mirror phone notifications to desktop | 📋 |
-| Media Control | Control media players remotely | 📋 |
-| Battery Status | Monitor remote device battery | 📋 |
-| Find Device | Ring a device to find it | 📋 |
-| SMS Sync | Read and send SMS from desktop | 📋 |
-| Remote Input | Mouse/keyboard from phone | 📋 |
+| Directory | What it is |
+|---|---|
+| `core/zima-connect-net` | everything between devices: connections, household, queue, LocalSend, Quick Share |
+| `core/zima-connect-hub` | the household server and its dashboard |
+| `core/zima-connect-android` | the bridge between `zima-connect-net` and the Android app |
+| `desktop` | app for Windows and Linux (Tauri 2, Svelte) |
+| `android` | app for Android (Kotlin, Jetpack Compose) |
+| `server` | Docker image and ZimaOS app of the server |
 
-## 🚀 Quick Start
+What travels between devices is described in [docs/protocol.md](docs/protocol.md).
 
-### Server (ZimaOS / Docker)
+## Installing
+
+Apps are in [Releases](https://github.com/jirkacepelka/zima-connect/releases).
+
+### Server
 
 ```bash
+cd server
 docker compose up -d
+docker logs zima-connect
 ```
 
-The server runs on port `9120` (API) and `9121` (Dashboard).
+Open `http://<server>:9121`. The first time it asks for the code from the log and for a new
+password. The dashboard uses plain HTTP: open it only from a network you trust.
 
-### Desktop (Windows / Linux)
-
-Download from [Releases](https://github.com/zima-connect/desktop/releases) or build from source:
+### Building
 
 ```bash
 cd desktop
@@ -68,22 +71,23 @@ npm install
 npm run tauri build
 ```
 
-### Android
+The Android app needs the native library first, see `.github/workflows/release.yml`.
 
-Download from [Google Play](https://play.google.com/store/apps/details?id=dev.zimaconnect) or build from source.
+## Security
 
-## 🔐 Security
+- Connections between devices: QUIC with TLS 1.3. Both sides prove their key, so nobody in between,
+  including relays, can read or change anything.
+- Queue on the server: X25519, HKDF and AES-256-GCM for the one device that will read it, signed by
+  the sender.
+- The list of people and devices is signed by the server; devices check it with the key they learned
+  when joining.
+- Password of the dashboard: Argon2id, with growing waits after wrong attempts.
+- Keys are ordinary files in the app's own data folder, readable by your user account.
 
-- **Transport**: TLS 1.3 (HTTPS + WSS)
-- **End-to-End**: X25519 key exchange + AES-256-GCM encryption
-- **Authentication**: JWT + device public keys
-- **Pairing**: Short Authentication String (6-digit PIN / QR code)
-- **Key Storage**: OS Keychain / Android Keystore / Linux Kernel Keyring
+## License
 
-## 📄 License
+GPL-3.0, see [LICENSE](LICENSE) for details.
 
-GPL-3.0 — see [LICENSE](LICENSE) for details.
+## Acknowledgments
 
-## 🙏 Acknowledgments
-
-Inspired by [KDE Connect](https://kdeconnect.kde.org/) — thank you for pioneering device connectivity on Linux.
+Inspired by [KDE Connect](https://kdeconnect.kde.org/).
