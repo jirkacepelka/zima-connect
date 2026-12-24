@@ -108,7 +108,10 @@ What to keep in mind so that older versions keep working is in
 
 ## License
 
-GPL-3.0, see [LICENSE](LICENSE) for details.
+- Everything in `core` (the library, the server and the Android bridge): MPL-2.0, see
+  [core/LICENSE](core/LICENSE). Any program may use the library, also a closed one; changes to these
+  files stay open.
+- The rest, including the apps for Windows, Linux and Android: GPL-3.0, see [LICENSE](LICENSE).
 
 ## Acknowledgments
 

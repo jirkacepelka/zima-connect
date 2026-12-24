@@ -189,5 +189,11 @@ Before a pull request, in `core`: `cargo fmt --check`, `cargo clippy --all-targe
 
 ## License
 
-The repository's [LICENSE](../LICENSE) is GPL-3.0. A program that contains the library has to be
-distributed under compatible terms. Speaking the protocol from your own code is not affected.
+- `core` is [MPL-2.0](../core/LICENSE). You may use the library in any program, also a closed one or
+  one in an app store. If you distribute it, say where its source is, and publish your changes to its
+  files under the same license. Your own files stay yours.
+- The apps in `desktop` and `android`, and the rest, are [GPL-3.0](../LICENSE). What contains their
+  code has to be distributed under compatible terms.
+
+For a package of the desktop app both apply: `GPL-3.0-only AND MPL-2.0`. Libraries it depends on have
+licenses of their own. Speaking the protocol from your own code needs no license.
