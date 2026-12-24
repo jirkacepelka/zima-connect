@@ -2184,6 +2184,28 @@ impl Node {
         }
     }
 
+    /// Pass a question to the app and wait for its answer (`sms_reply` and the like).
+    async fn ask_app(
+        &self,
+        seconds: u64,
+        no_answer: &str,
+        question: impl FnOnce(u64) -> Event,
+    ) -> Response {
+        let next = &self.inner.next_call;
+        let req_id = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.inner.rpc.lock().unwrap().insert(req_id, tx);
+        let _ = self.inner.events.send(question(req_id));
+        let Ok(Ok(value)) = tokio::time::timeout(Duration::from_secs(seconds), rx).await else {
+            self.inner.rpc.lock().unwrap().remove(&req_id);
+            return Response::refuse(Code::NoAnswer, no_answer);
+        };
+        match value.get("error").and_then(|e| e.as_str()) {
+            Some(m) => Response::refuse(Code::Other, m),
+            None => Response::Json { value },
+        }
+    }
+
     async fn handle_device_request<R: tokio::io::AsyncRead + Unpin>(
         &self,
         req: &Request,
@@ -2274,125 +2296,60 @@ impl Node {
                 Response::Ok
             }
             Request::Files { op } => {
-                let req_id = self
-                    .inner
-                    .next_call
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                self.inner.rpc.lock().unwrap().insert(req_id, tx);
-                let _ = ev.send(Event::FilesRequest {
-                    req_id,
-                    from: who.id,
-                    from_name: who.name,
-                    op: op.clone(),
-                });
-                match tokio::time::timeout(Duration::from_secs(20), rx).await {
-                    Ok(Ok(value)) => {
-                        if let Some(m) = value.get("error").and_then(|e| e.as_str()) {
-                            Response::refuse(Code::Other, m)
-                        } else {
-                            Response::Json { value }
-                        }
-                    }
-                    _ => {
-                        self.inner.rpc.lock().unwrap().remove(&req_id);
-                        Response::refuse(
-                            Code::NoAnswer,
-                            "the device did not answer (is file sharing on?)",
-                        )
-                    }
-                }
+                let op = op.clone();
+                self.ask_app(
+                    20,
+                    "the device did not answer (is file sharing on?)",
+                    |req_id| Event::FilesRequest {
+                        req_id,
+                        from: who.id,
+                        from_name: who.name,
+                        op,
+                    },
+                )
+                .await
             }
             Request::Screen { op } => {
-                let req_id = self
-                    .inner
-                    .next_call
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                self.inner.rpc.lock().unwrap().insert(req_id, tx);
-                let _ = ev.send(Event::ScreenRequest {
-                    req_id,
-                    from: who.id,
-                    from_name: who.name,
-                    op: op.clone(),
-                });
-                match tokio::time::timeout(Duration::from_secs(10), rx).await {
-                    Ok(Ok(value)) => {
-                        if let Some(m) = value.get("error").and_then(|e| e.as_str()) {
-                            Response::refuse(Code::Other, m)
-                        } else {
-                            Response::Json { value }
-                        }
-                    }
-                    _ => {
-                        self.inner.rpc.lock().unwrap().remove(&req_id);
-                        Response::refuse(
-                            Code::NoAnswer,
-                            "the phone did not answer (is screen sharing on?)",
-                        )
-                    }
-                }
+                let op = op.clone();
+                self.ask_app(
+                    10,
+                    "the phone did not answer (is screen sharing on?)",
+                    |req_id| Event::ScreenRequest {
+                        req_id,
+                        from: who.id,
+                        from_name: who.name,
+                        op,
+                    },
+                )
+                .await
             }
             Request::Phone { op } => {
-                let req_id = self
-                    .inner
-                    .next_call
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                self.inner.rpc.lock().unwrap().insert(req_id, tx);
-                let _ = ev.send(Event::PhoneRequest {
-                    req_id,
-                    from: who.id,
-                    from_name: who.name,
-                    op: op.clone(),
-                });
-                match tokio::time::timeout(Duration::from_secs(15), rx).await {
-                    Ok(Ok(value)) => {
-                        if let Some(m) = value.get("error").and_then(|e| e.as_str()) {
-                            Response::refuse(Code::Other, m)
-                        } else {
-                            Response::Json { value }
-                        }
-                    }
-                    _ => {
-                        self.inner.rpc.lock().unwrap().remove(&req_id);
-                        Response::refuse(
-                            Code::NoAnswer,
-                            "the phone did not answer (are phone calls shared on it?)",
-                        )
-                    }
-                }
+                let op = op.clone();
+                self.ask_app(
+                    15,
+                    "the phone did not answer (are phone calls shared on it?)",
+                    |req_id| Event::PhoneRequest {
+                        req_id,
+                        from: who.id,
+                        from_name: who.name,
+                        op,
+                    },
+                )
+                .await
             }
             Request::Sms { op } => {
-                // Ask the app, wait for its answer (it reads the phone's messages).
-                let req_id = self
-                    .inner
-                    .next_call
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                self.inner.rpc.lock().unwrap().insert(req_id, tx);
-                let _ = ev.send(Event::SmsRequest {
-                    req_id,
-                    from: who.id,
-                    from_name: who.name,
-                    op: op.clone(),
-                });
-                match tokio::time::timeout(Duration::from_secs(20), rx).await {
-                    Ok(Ok(value)) => {
-                        if let Some(m) = value.get("error").and_then(|e| e.as_str()) {
-                            Response::refuse(Code::Other, m)
-                        } else {
-                            Response::Json { value }
-                        }
-                    }
-                    _ => {
-                        self.inner.rpc.lock().unwrap().remove(&req_id);
-                        Response::refuse(
-                            Code::NoAnswer,
-                            "the phone did not answer (are text messages shared on it?)",
-                        )
-                    }
-                }
+                let op = op.clone();
+                self.ask_app(
+                    20,
+                    "the phone did not answer (are text messages shared on it?)",
+                    |req_id| Event::SmsRequest {
+                        req_id,
+                        from: who.id,
+                        from_name: who.name,
+                        op,
+                    },
+                )
+                .await
             }
             Request::Battery { percent, charging } => {
                 let _ = ev.send(Event::Battery {
