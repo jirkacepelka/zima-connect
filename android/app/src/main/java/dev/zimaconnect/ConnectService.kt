@@ -4,8 +4,6 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -141,12 +139,14 @@ class ConnectService : Service() {
             "clipboard" -> {
                 val text = ev.getString("text")
                 val from = ev.getString("from_name")
-                withContext(Dispatchers.Main) {
-                    getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText("Zima Connect", text))
+                val mine = AppModel.contacts.any { it.id == ev.optString("from") && it.mine }
+                AppModel.log("clipboard", "Text received", "${text.length} characters from $from")
+                if (mine && TextOffers.automatic(this)) {
+                    withContext(Dispatchers.Main) { TextOffers.copy(this@ConnectService, text) }
+                    notify("Text from $from", "Copied. Paste it anywhere.")
+                } else {
+                    TextOffers.offer(this, from, text, nextId++)
                 }
-                AppModel.log("clipboard", "Clipboard received", "${text.length} characters from $from")
-                notify("Clipboard from $from", "Copied. Paste it anywhere.")
             }
             "file_received" -> {
                 val name = ev.getString("name")

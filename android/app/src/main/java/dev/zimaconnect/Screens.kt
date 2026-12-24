@@ -504,6 +504,8 @@ private fun SettingsScreen(say: (String) -> Unit, onLeft: () -> Unit) {
             FilesCard(say)
             Spacer(Modifier.height(12.dp))
             NearbyCard(say)
+            Spacer(Modifier.height(12.dp))
+            TextsCard()
             Spacer(Modifier.height(16.dp))
             RenameCard(say)
             if (AppModel.household != null) {

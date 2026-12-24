@@ -108,6 +108,8 @@
 
         <receiver android:name=".StopRingReceiver" android:exported="false" />
         <receiver android:name=".InstallReceiver" android:exported="false" />
+        <receiver android:name=".CopyTextReceiver" android:exported="false" />
+        <receiver android:name=".LocalSendReceiver" android:exported="false" />
 
         <receiver android:name=".PhoneStateReceiver" android:exported="true">
             <intent-filter>
