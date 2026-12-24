@@ -4,10 +4,12 @@
 //! * Serves the administration dashboard (password protected) for people, devices and policy.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::extract::ConnectInfo as From;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -15,10 +17,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use zima_connect_net::{AdminOp, Node, NodeConfig, RelaySetting};
 
+mod admin;
 mod update;
+
+use admin::{Admin, Denied};
 
 const DASHBOARD: &str = include_str!("dashboard.html");
 const FONT_SANS: &[u8] = include_bytes!("fonts/Geist-Variable.woff2");
@@ -35,12 +39,6 @@ fn font(bytes: &'static [u8]) -> Response {
         .into_response()
 }
 const SESSION_COOKIE: &str = "zc_session";
-
-#[derive(Serialize, Deserialize, Clone)]
-struct AdminRecord {
-    salt: String,
-    hash: String,
-}
 
 /// The server's own relay (so devices need no public relay at all).
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -62,8 +60,7 @@ struct AppState {
     /// Newer release found on GitHub (checked every few hours).
     update: Mutex<Option<update::Info>>,
     update_checked: Mutex<Option<Instant>>,
-    admin_path: PathBuf,
-    admin: Mutex<Option<AdminRecord>>,
+    admin: Admin,
     sessions: Mutex<HashSet<String>>,
     /// device id -> round-trip ms (None = unreachable), refreshed in the background.
     probes: Mutex<HashMap<String, Option<u64>>>,
@@ -118,26 +115,6 @@ fn rand_hex(n: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn hash_password(salt: &str, password: &str) -> String {
-    let mut h = Sha256::digest(format!("{salt}{password}").as_bytes());
-    for _ in 0..50_000 {
-        let mut d = Sha256::new();
-        d.update(h);
-        d.update(salt.as_bytes());
-        d.update(password.as_bytes());
-        h = d.finalize();
-    }
-    h.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn constant_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-            == 0
-}
-
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -176,14 +153,6 @@ impl AppState {
         self.sessions.lock().unwrap().insert(token.clone());
         token
     }
-
-    fn save_admin(&self, rec: &AdminRecord) {
-        let _ = std::fs::write(
-            &self.admin_path,
-            serde_json::to_vec(rec).unwrap_or_default(),
-        );
-        *self.admin.lock().unwrap() = Some(rec.clone());
-    }
 }
 
 fn with_session(token: &str, body: Value) -> Response {
@@ -200,7 +169,7 @@ type St = State<Arc<AppState>>;
 
 async fn session(State(st): St, headers: HeaderMap) -> Response {
     Json(json!({
-        "configured": st.admin.lock().unwrap().is_some(),
+        "configured": st.admin.configured(),
         "authed": st.authed(&headers),
     }))
     .into_response()
@@ -211,32 +180,35 @@ struct Password {
     password: String,
 }
 
-async fn setup(State(st): St, Json(b): Json<Password>) -> Response {
-    if st.admin.lock().unwrap().is_some() {
-        return err(
-            StatusCode::CONFLICT,
-            "an administrator password is already set",
-        );
+fn denied(e: Denied, wrong: &str) -> Response {
+    match e {
+        Denied::Wrong => err(StatusCode::UNAUTHORIZED, wrong),
+        Denied::Wait(s) => err(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("too many attempts, try again in {s} s"),
+        ),
+        Denied::Other(m) => err(StatusCode::BAD_REQUEST, &m),
     }
-    if b.password.chars().count() < 8 {
-        return err(StatusCode::BAD_REQUEST, "use at least 8 characters");
+}
+
+#[derive(Deserialize)]
+struct Setup {
+    #[serde(default)]
+    code: String,
+    password: String,
+}
+
+async fn setup(State(st): St, From(from): From<SocketAddr>, Json(b): Json<Setup>) -> Response {
+    if let Err(e) = st.admin.set_up(from.ip(), &b.code, b.password).await {
+        return denied(e, "wrong code; the right one is in the log of this server");
     }
-    let salt = rand_hex(16);
-    let hash = hash_password(&salt, &b.password);
-    st.save_admin(&AdminRecord { salt, hash });
     let token = st.new_session();
     with_session(&token, json!({ "ok": true }))
 }
 
-async fn login(State(st): St, Json(b): Json<Password>) -> Response {
-    let rec = st.admin.lock().unwrap().clone();
-    let Some(rec) = rec else {
-        return err(StatusCode::CONFLICT, "no administrator password set yet");
-    };
-    let ok = constant_eq(&hash_password(&rec.salt, &b.password), &rec.hash);
-    if !ok {
-        tokio::time::sleep(Duration::from_secs(1)).await; // slows down guessing
-        return err(StatusCode::UNAUTHORIZED, "wrong password");
+async fn login(State(st): St, From(from): From<SocketAddr>, Json(b): Json<Password>) -> Response {
+    if let Err(e) = st.admin.check(from.ip(), b.password).await {
+        return denied(e, "wrong password");
     }
     let token = st.new_session();
     with_session(&token, json!({ "ok": true }))
@@ -261,27 +233,17 @@ struct ChangePassword {
 
 async fn change_password(
     State(st): St,
+    From(from): From<SocketAddr>,
     headers: HeaderMap,
     Json(b): Json<ChangePassword>,
 ) -> Response {
     if !st.authed(&headers) {
         return err(StatusCode::UNAUTHORIZED, "sign in first");
     }
-    let rec = st.admin.lock().unwrap().clone();
-    let Some(rec) = rec else {
-        return err(StatusCode::CONFLICT, "no password set");
-    };
-    if !constant_eq(&hash_password(&rec.salt, &b.current), &rec.hash) {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        return err(StatusCode::UNAUTHORIZED, "current password is wrong");
+    match st.admin.change(from.ip(), b.current, b.new).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => denied(e, "current password is wrong"),
     }
-    if b.new.chars().count() < 8 {
-        return err(StatusCode::BAD_REQUEST, "use at least 8 characters");
-    }
-    let salt = rand_hex(16);
-    let hash = hash_password(&salt, &b.new);
-    st.save_admin(&AdminRecord { salt, hash });
-    Json(json!({ "ok": true })).into_response()
 }
 
 async fn state(State(st): St, headers: HeaderMap) -> Response {
@@ -524,10 +486,10 @@ async fn main() -> anyhow::Result<()> {
         println!("Warning: {p}");
     }
 
-    let admin_path = data_dir.join("admin.json");
-    let admin_rec: Option<AdminRecord> = std::fs::read(&admin_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
+    let password = Admin::load(data_dir.join("admin.json"));
+    if let Some(m) = password.notice() {
+        println!("{m}");
+    }
 
     let relay_path = data_dir.join("relay.json");
     let relay_cfg: RelayCfg = std::fs::read(&relay_path)
@@ -548,8 +510,7 @@ async fn main() -> anyhow::Result<()> {
         data_dir: data_dir.clone(),
         update: Mutex::new(None),
         update_checked: Mutex::new(None),
-        admin_path,
-        admin: Mutex::new(admin_rec),
+        admin: password,
         sessions: Mutex::new(HashSet::new()),
         probes: Mutex::new(HashMap::new()),
         started: Instant::now(),
@@ -615,11 +576,14 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     node.shutdown().await;
     Ok(())
 }

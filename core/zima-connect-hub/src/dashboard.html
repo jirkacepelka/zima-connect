@@ -330,17 +330,18 @@ function viewAuth() {
     <h1>${first ? 'Set an administrator password' : 'Sign in'}</h1>
     <p>${first ? 'You will use it to add people and devices and to decide what they may do for each other.' : 'Enter the administrator password for this server.'}</p>
     <div class="stack">
+      ${first ? '<div><label class="label" for="code">Code from the server log</label><input class="field mono" id="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" required aria-describedby="codehint"><div class="sub" id="codehint" style="white-space:normal;margin-top:6px">It proves that the server is yours. In ZimaOS open the menu of the app, then Logs. Elsewhere run <span class="mono">docker logs zima-connect</span>.</div></div>' : ''}
       <div><label class="label" for="pw">Password</label><input class="field" id="pw" type="password" autocomplete="${first ? 'new-password' : 'current-password'}" required aria-describedby="pwhint"></div>
       ${first ? '<div><label class="label" for="pw2">Repeat password</label><input class="field" id="pw2" type="password" autocomplete="new-password" required></div><div class="sub" id="pwhint">At least 8 characters.</div>' : ''}
       <div class="err" id="err" role="alert"></div>
       <button class="btn btn-primary" style="height:40px;justify-content:center">${first ? 'Continue' : 'Sign in'}</button>
     </div></form></main>`;
-  $('#pw').focus();
+  $(first ? '#code' : '#pw').focus();
   $('#f').onsubmit = async e => {
     e.preventDefault();
     const pw = $('#pw').value;
     if (first && pw !== $('#pw2').value) { $('#err').textContent = 'The passwords do not match.'; return; }
-    try { await api(first ? '/api/setup' : '/api/login', { password: pw }); if (first) { try { sessionStorage.setItem('zc-onboard', '1'); } catch {} } await boot(); }
+    try { await (first ? api('/api/setup', { code: $('#code').value, password: pw }) : api('/api/login', { password: pw })); if (first) { try { sessionStorage.setItem('zc-onboard', '1'); } catch {} } await boot(); }
     catch (x) { $('#err').textContent = x.message; }
   };
 }
