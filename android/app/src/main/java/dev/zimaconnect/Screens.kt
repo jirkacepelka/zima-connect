@@ -502,6 +502,8 @@ private fun SettingsScreen(say: (String) -> Unit, onLeft: () -> Unit) {
             ScreenCard(say)
             Spacer(Modifier.height(12.dp))
             FilesCard(say)
+            Spacer(Modifier.height(12.dp))
+            NearbyCard(say)
             Spacer(Modifier.height(16.dp))
             RenameCard(say)
             if (AppModel.household != null) {
@@ -556,6 +558,45 @@ private fun SettingsScreen(say: (String) -> Unit, onLeft: () -> Unit) {
                     }
                 }) { Text("Leave household", color = MaterialTheme.colorScheme.error) }
             }
+        }
+    }
+}
+
+/** Visible to LocalSend users nearby, for ten minutes at a time. */
+@Composable
+private fun NearbyCard(say: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var left by remember { mutableStateOf<Long?>(null) }
+    suspend fun load() {
+        left = runCatching { Api.call("ls_visible") as? Number }.getOrNull()?.toLong()
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            load()
+            delay(1_000)
+        }
+    }
+    fun show(seconds: Int) {
+        scope.launch {
+            runCatching { Api.call("ls_show", Api.args("seconds" to seconds)) }.onFailure { say(it.message ?: "That did not work") }
+            load()
+        }
+    }
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Text("Receive from people nearby", style = MaterialTheme.typography.titleMedium)
+            val s = left
+            Text(
+                when {
+                    s == null -> "Hidden. Turn it on when somebody with the LocalSend app wants to send you something."
+                    s >= 60 -> "Visible, ${(s + 59) / 60} min left. You always get asked first."
+                    else -> "Visible, $s s left. You always get asked first."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = { show(if (s == null) 600 else 0) }) { Text(if (s == null) "Show for 10 minutes" else "Hide now") }
         }
     }
 }

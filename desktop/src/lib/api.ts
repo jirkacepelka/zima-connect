@@ -144,6 +144,10 @@ export const api = {
   phoneOp: (peerId: string, op: PhoneOp) => invoke<unknown>('phone_op', { peerId, op }),
   lsPeers: () => invoke<LsPeer[]>('ls_peers'),
   lsSend: (fingerprint: string, paths: string[]) => invoke<void>('ls_send', { fingerprint, paths }),
+  /** Seconds left, null when hidden. */
+  nearbyShow: (seconds: number) => invoke<number | null>('nearby_show', { seconds }),
+  nearbyVisible: () => invoke<number | null>('nearby_visible'),
+  nearbyLook: () => invoke<void>('nearby_look'),
   lsDecide: (session: string, accept: boolean) => invoke<void>('ls_decide', { session, accept }),
   bluetoothSettings: () => invoke<void>('bluetooth_settings'),
   setMyColor: (hue: number) => invoke<void>('set_my_color', { hue }),

@@ -40,6 +40,7 @@ async fn interop_receive() {
     .await
     .unwrap();
     let mut ev = qs.subscribe();
+    qs.show_for(Duration::from_secs(120));
     println!("PORT={}", qs.port());
     let me = qs.clone();
     let r = tokio::time::timeout(Duration::from_secs(90), async move {

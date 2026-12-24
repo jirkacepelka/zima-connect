@@ -45,6 +45,22 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Be visible to people nearby for this long, with what the settings allow. Zero hides.
+    pub fn show_nearby(&self, time: std::time::Duration) {
+        let (ls, qs) = {
+            let s = self.settings.lock().unwrap();
+            (s.localsend, s.quickshare)
+        };
+        let of = |on: bool| if on { time } else { std::time::Duration::ZERO };
+        self.localsend.show_for(of(ls));
+        self.quickshare.show_for(of(qs));
+    }
+
+    /// Seconds until this computer hides again.
+    pub fn nearby_left(&self) -> Option<u64> {
+        self.localsend.visible_for().max(self.quickshare.visible_for()).map(|d| d.as_secs())
+    }
+
     pub fn new(node: Node, localsend: LocalSend, quickshare: QuickShare, data_dir: PathBuf, settings: Settings) -> Self {
         Self {
             node,

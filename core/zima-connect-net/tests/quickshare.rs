@@ -20,6 +20,7 @@ async fn send_and_receive() {
     let a = node(&tmp, "alice").await;
     let b = node(&tmp, "bob").await;
     let peer = a.peer_at("127.0.0.1".parse().unwrap(), b.port());
+    b.show_for(Duration::from_secs(60));
 
     let big = tmp.join("big.bin");
     let payload: Vec<u8> = (0..1_700_000u32).map(|i| (i % 251) as u8).collect(); // several chunks
@@ -92,6 +93,31 @@ async fn send_and_receive() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Nobody can offer files unless the user made the device visible, and that ends by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_unless_asked_for() {
+    let tmp = std::env::temp_dir().join(format!("zc-qs-h-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let a = node(&tmp, "alice").await;
+    let b = node(&tmp, "bob").await;
+    let peer = a.peer_at("127.0.0.1".parse().unwrap(), b.port());
+    let src = tmp.join("x.txt");
+    std::fs::write(&src, "x").unwrap();
+    let mut ev = b.subscribe();
+    let offer = || a.send(&peer, std::slice::from_ref(&src));
+
+    assert!(b.visible_for().is_none());
+    assert!(offer().await.is_err());
+    assert!(ev.try_recv().is_err(), "a hidden device was asked");
+
+    b.show_for(Duration::from_millis(500));
+    assert!(b.visible_for().is_some());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(b.visible_for().is_none());
+    assert!(offer().await.is_err());
+    assert!(ev.try_recv().is_err());
+}
+
 /// Needs a network with multicast, so it only runs on request (`-- --ignored`).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
@@ -108,7 +134,7 @@ async fn discovery_by_mdns() {
     };
     let a = mk("alice-lap").await.unwrap();
     let b = mk("bob-lap").await.unwrap();
-    b.set_visible(true);
+    b.show_for(Duration::from_secs(60));
     let mut found = None;
     for _ in 0..40 {
         if let Some(p) = a.peers().into_iter().find(|p| p.alias == "bob-lap") {

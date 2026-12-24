@@ -129,7 +129,7 @@ fn perform(app: &AppHandle, state: &AppState, kind: Kind, from: &str, value: &st
 /// A system notification with a button. `on(true)`: the button, `on(false)`: the notification itself.
 /// The notification plugin has no buttons on computers, so this uses the libraries below it.
 #[cfg(windows)]
-fn notify(app: &AppHandle, title: &str, body: &str, button: &str, on: impl Fn(bool) + Send + 'static) {
+pub fn notify(app: &AppHandle, title: &str, body: &str, button: &str, on: impl Fn(bool) + Send + 'static) {
     use tauri_winrt_notification::Toast;
     // Windows only shows notifications of installed apps; a build started by hand borrows an id.
     let built = std::env::current_exe().is_ok_and(|p| p.parent().is_some_and(|d| d.ends_with("target/debug") || d.ends_with("target/release")));
@@ -149,7 +149,7 @@ fn notify(app: &AppHandle, title: &str, body: &str, button: &str, on: impl Fn(bo
 }
 
 #[cfg(target_os = "linux")]
-fn notify(_app: &AppHandle, title: &str, body: &str, button: &str, on: impl Fn(bool) + Send + 'static) {
+pub fn notify(_app: &AppHandle, title: &str, body: &str, button: &str, on: impl Fn(bool) + Send + 'static) {
     let mut n = notify_rust::Notification::new();
     // Some notification areas read the body as markup.
     let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
@@ -166,7 +166,7 @@ fn notify(_app: &AppHandle, title: &str, body: &str, button: &str, on: impl Fn(b
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn notify(app: &AppHandle, title: &str, body: &str, _button: &str, _on: impl Fn(bool) + Send + 'static) {
+pub fn notify(app: &AppHandle, title: &str, body: &str, _button: &str, _on: impl Fn(bool) + Send + 'static) {
     use tauri_plugin_notification::NotificationExt;
     let _ = app.notification().builder().title(title).body(body).show();
 }

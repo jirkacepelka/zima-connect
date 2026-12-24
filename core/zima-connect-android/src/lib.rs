@@ -77,6 +77,8 @@ struct Args {
     #[serde(default)]
     input: Option<RemoteInput>,
     #[serde(default)]
+    seconds: u64,
+    #[serde(default)]
     percent: u8,
     #[serde(default)]
     hue: u16,
@@ -155,6 +157,17 @@ async fn dispatch(method: &str, args_json: &str) -> anyhow::Result<Value> {
             Value::Null
         }
         "ls_peers" => serde_json::to_value(ls()?.peers())?,
+        // Be visible to LocalSend users nearby for this many seconds; 0 hides the phone.
+        "ls_show" => {
+            ls()?.show_for(Duration::from_secs(a.seconds));
+            Value::Null
+        }
+        // Seconds left, or null.
+        "ls_visible" => serde_json::to_value(ls()?.visible_for().map(|d| d.as_secs()))?,
+        "ls_look" => {
+            ls()?.look_around();
+            Value::Null
+        }
         "ls_send" => {
             let l = ls()?;
             let peer = l

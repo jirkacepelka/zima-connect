@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,8 +28,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Notify};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::visibility::Visibility;
 
 /// The port LocalSend uses for discovery and (by default) transfers.
 pub const PORT: u16 = 53317;
@@ -168,7 +169,9 @@ struct Inner {
     pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     tls_client: Arc<ClientConfig>,
     /// Announce this device and accept transfers. Sending to others always works.
-    visible: AtomicBool,
+    visible: Visibility,
+    /// Announce now: the user made the device visible or looks for others.
+    announce: Notify,
 }
 
 #[derive(Clone)]
@@ -348,7 +351,8 @@ impl LocalSend {
                 session: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 tls_client: Arc::new(client),
-                visible: AtomicBool::new(true),
+                visible: Visibility::default(),
+                announce: Notify::new(),
             }),
         };
 
@@ -395,9 +399,23 @@ impl LocalSend {
         &self.inner.fingerprint
     }
 
-    /// Show this device to LocalSend users (and accept what they send) or hide it.
-    pub fn set_visible(&self, on: bool) {
-        self.inner.visible.store(on, Ordering::Relaxed);
+    /// Show this device to LocalSend users and let them offer files, for this long. Zero hides it.
+    pub fn show_for(&self, time: Duration) {
+        self.inner.visible.show_for(time);
+        if !time.is_zero() {
+            self.inner.announce.notify_one();
+        }
+    }
+
+    /// How long the device stays visible, `None` when it is not.
+    pub fn visible_for(&self) -> Option<Duration> {
+        self.inner.visible.left()
+    }
+
+    /// Find devices to send to. The others only answer an announcement, so they see this
+    /// device's name; without [`show_for`](Self::show_for) they still cannot offer it anything.
+    pub fn look_around(&self) {
+        self.inner.announce.notify_one();
     }
 
     pub fn set_alias(&self, alias: &str) {
@@ -513,7 +531,7 @@ impl LocalSend {
                     continue;
                 }
                 me.add_peer(from.ip(), &info);
-                if info.announce == Some(true) && me.inner.visible.load(Ordering::Relaxed) {
+                if info.announce == Some(true) && me.inner.visible.is_on() {
                     // Tell the announcer about us over HTTP, as the protocol says.
                     let me = me.clone();
                     tokio::spawn(async move {
@@ -540,19 +558,21 @@ impl LocalSend {
         let me = self.clone();
         tokio::spawn(async move {
             let dest = SocketAddr::from((GROUP, PORT));
-            let mut round = 0u32;
+            let mut soon = 0; // the first announcements come close together: some get lost
             loop {
-                if me.inner.visible.load(Ordering::Relaxed) {
+                let pause = match soon {
+                    0 => Duration::from_secs(30),
+                    _ => Duration::from_secs(2),
+                };
+                tokio::select! {
+                    _ = me.inner.announce.notified() => soon = 4,
+                    _ = tokio::time::sleep(pause) => {}
+                }
+                if soon > 0 || me.inner.visible.is_on() {
                     let msg = serde_json::to_vec(&me.info(Some(true))).unwrap_or_default();
                     let _ = sock.send_to(&msg, dest).await;
                 }
-                round += 1;
-                tokio::time::sleep(if round < 4 {
-                    Duration::from_secs(2)
-                } else {
-                    Duration::from_secs(30)
-                })
-                .await;
+                soon = i32::max(soon - 1, 0);
             }
         });
     }
@@ -566,6 +586,7 @@ impl LocalSend {
             return plain(StatusCode::NOT_FOUND);
         };
         match (req.method(), rest) {
+            (&Method::GET, "/info") if !self.inner.visible.is_on() => plain(StatusCode::FORBIDDEN),
             (&Method::GET, "/info") => json_resp(
                 StatusCode::OK,
                 serde_json::to_value(self.info(None)).unwrap_or_default(),
@@ -578,6 +599,9 @@ impl LocalSend {
                     return plain(StatusCode::BAD_REQUEST);
                 };
                 self.add_peer(ip, &info);
+                if !self.inner.visible.is_on() {
+                    return plain(StatusCode::FORBIDDEN);
+                }
                 json_resp(
                     StatusCode::OK,
                     serde_json::to_value(self.info(None)).unwrap_or_default(),
@@ -612,7 +636,7 @@ impl LocalSend {
         if p.files.is_empty() {
             return plain(StatusCode::BAD_REQUEST);
         }
-        if !self.inner.visible.load(Ordering::Relaxed) {
+        if !self.inner.visible.is_on() {
             return plain(StatusCode::FORBIDDEN);
         }
         let sid = rand_hex(12);

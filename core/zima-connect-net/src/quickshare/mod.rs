@@ -37,6 +37,7 @@ use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::visibility::Visibility;
 use proto::*;
 
 pub const SERVICE: &str = "_FC9F5ED42C8A._tcp.local.";
@@ -137,7 +138,7 @@ struct Inner {
     pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     peers: Mutex<HashMap<String, (Peer, std::time::Instant)>>,
     mdns: Mutex<Option<mdns_sd::ServiceDaemon>>,
-    visible: Mutex<bool>,
+    visible: Visibility,
 }
 
 #[derive(Clone)]
@@ -166,7 +167,7 @@ impl QuickShare {
             pending: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             mdns: Mutex::new(None),
-            visible: Mutex::new(false),
+            visible: Visibility::default(),
         });
         let qs = QuickShare {
             inner: inner.clone(),
@@ -177,6 +178,9 @@ impl QuickShare {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                if !inner.visible.is_on() {
+                    continue;
+                }
                 let inner = inner.clone();
                 tokio::spawn(async move {
                     if let Err(e) = serve(inner, stream).await {
@@ -202,15 +206,31 @@ impl QuickShare {
 
     pub fn set_alias(&self, alias: &str) {
         self.inner.cfg.lock().unwrap().0 = alias.to_string();
-        if *self.inner.visible.lock().unwrap() {
+        if self.inner.visible.is_on() {
             self.advertise(true);
         }
     }
 
-    /// Show this computer to Quick Share users nearby (they still see a PIN and you still accept).
-    pub fn set_visible(&self, on: bool) {
-        *self.inner.visible.lock().unwrap() = on;
-        self.advertise(on);
+    /// Show this computer to Quick Share users nearby for this long (they still see a PIN and you
+    /// still accept). Zero hides it.
+    pub fn show_for(&self, time: Duration) {
+        self.inner.visible.show_for(time);
+        self.advertise(!time.is_zero());
+        if !time.is_zero() {
+            let me = self.clone();
+            tokio::spawn(async move {
+                // It may have been prolonged meanwhile; then the later call takes care.
+                tokio::time::sleep(time + Duration::from_millis(50)).await;
+                if !me.inner.visible.is_on() {
+                    me.advertise(false);
+                }
+            });
+        }
+    }
+
+    /// How long the computer stays visible, `None` when it is not.
+    pub fn visible_for(&self) -> Option<Duration> {
+        self.inner.visible.left()
     }
 
     pub fn peers(&self) -> Vec<Peer> {

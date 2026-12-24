@@ -37,6 +37,14 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// Somebody nearby offers files. The question waits in the window, which is not pushed in front of
+/// what the user is doing; the notification leads there.
+fn asks_nearby(app: &tauri::AppHandle, from: &str, n: usize, pin: &str) {
+    let title = format!("{from} wants to send you {n} item{}", if n == 1 { "" } else { "s" });
+    let a = app.clone();
+    offers::notify(app, &title, &format!("{pin}Open Zima Connect to accept or decline"), "Open", move |_| show_main(&a));
+}
+
 /// Events were lost in a burst. Say so and let the window load everything again.
 fn missed<T>(app: &tauri::AppHandle, state: &AppState, next: Next<T>) {
     let Next::Missed(n) = next else { return };
@@ -123,7 +131,6 @@ fn main() {
                 }
             })
             .map_err(|e| format!("could not start LocalSend: {e:#}"))?;
-            ls.set_visible(prefs.localsend);
             // Quick Share: what Android phones use. Optional: if it cannot start, the rest still works.
             let qs = tauri::async_runtime::block_on(QuickShare::start(quickshare::Config {
                 receive_dir: download_dir_copy.clone(),
@@ -132,7 +139,6 @@ fn main() {
                 discovery: true,
             }))
             .map_err(|e| format!("could not start Quick Share: {e:#}"))?;
-            qs.set_visible(prefs.quickshare);
             let state = Arc::new(AppState::new(node.clone(), ls.clone(), qs.clone(), data_dir_copy, prefs));
             for p in node.problems().into_iter().chain(settings_problem) {
                 state.log("problem", "Some saved data was damaged", p.clone(), false, None);
@@ -150,9 +156,7 @@ fn main() {
                         };
                         match ev {
                             QsEvent::Incoming { session, from, pin, files } => {
-                                show_main(&handle);
-                                let n = files.len();
-                                let _ = handle.notification().builder().title(format!("{from} wants to send you {} item{}", n, if n == 1 { "" } else { "s" })).body(format!("PIN {pin}. Open Zima Connect to accept or decline")).show();
+                                asks_nearby(&handle, &from, files.len(), &format!("PIN {pin}. "));
                                 let _ = handle.emit("ls-incoming", serde_json::json!({ "session": session, "from": from, "files": files, "pin": pin, "via": "Quick Share" }));
                             }
                             QsEvent::Received { from, name, path, size } => {
@@ -183,9 +187,7 @@ fn main() {
                         };
                         match ev {
                             LsEvent::Incoming { session, from, files } => {
-                                show_main(&handle);
-                                let n = files.len();
-                                let _ = handle.notification().builder().title(format!("{from} wants to send you {} file{}", n, if n == 1 { "" } else { "s" })).body("Open Zima Connect to accept or decline").show();
+                                asks_nearby(&handle, &from, files.len(), "");
                                 let _ = handle.emit("ls-incoming", serde_json::json!({ "session": session, "from": from, "files": files, "via": "LocalSend" }));
                             }
                             LsEvent::Received { from, name, path, size } => {
@@ -215,13 +217,15 @@ fn main() {
             // Tray: Zima Connect keeps running in the background.
             let open = MenuItem::with_id(app, "open", "Open Zima Connect", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let nearby = MenuItem::with_id(app, "nearby", "Show to people nearby for 10 minutes", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &nearby, &quit])?;
             let mut tray = TrayIconBuilder::with_id("main")
                 .tooltip("Zima Connect")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {
                     "open" => show_main(app),
+                    "nearby" => app.state::<state::SharedState>().show_nearby(std::time::Duration::from_secs(600)),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -381,6 +385,9 @@ fn main() {
             commands::ls_peers,
             commands::ls_send,
             commands::ls_decide,
+            commands::nearby_show,
+            commands::nearby_visible,
+            commands::nearby_look,
             commands::bluetooth_settings,
             commands::check_update,
             commands::install_update,

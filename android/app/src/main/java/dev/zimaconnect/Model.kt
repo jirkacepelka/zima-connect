@@ -237,7 +237,7 @@ object AppModel {
         if (ready.await().not()) return
         household = parseHousehold(Api.call("household"))
         contacts = parseContacts(Api.call("contacts"), contacts)
-        nearby = runCatching { LocalSendBridge.parse(Api.call("ls_peers")) }.getOrDefault(emptyList())
+        loadNearby()
         val pinged = coroutineScope {
             contacts.map { c ->
                 async {
@@ -319,6 +319,19 @@ object AppModel {
             if (delivery == Delivery.Queued) "${peer.name} is offline, the server will deliver it" else "${text.length} characters to ${peer.name}",
         )
         return delivery
+    }
+
+    private suspend fun loadNearby() {
+        nearby = runCatching { LocalSendBridge.parse(Api.call("ls_peers")) }.getOrDefault(emptyList())
+    }
+
+    /** LocalSend devices only report when asked: ask, and collect the answers. */
+    suspend fun lookNearby() {
+        runCatching { Api.call("ls_look") }
+        repeat(4) {
+            kotlinx.coroutines.delay(1_500)
+            loadNearby()
+        }
     }
 
     suspend fun sendNearby(peer: Nearby, file: File, label: String) {

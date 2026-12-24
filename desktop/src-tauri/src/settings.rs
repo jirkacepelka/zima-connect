@@ -18,10 +18,10 @@ pub struct Settings {
     /// Off for a new installation; a file without this line is from a version where it was on.
     #[serde(default = "yes")]
     pub allow_remote: bool,
-    /// Show this computer to LocalSend users nearby and accept files they send (after asking).
+    /// When the user makes this computer visible for a while: also to LocalSend users.
     #[serde(default = "yes")]
     pub localsend: bool,
-    /// Show this computer to Quick Share (Android) users nearby and accept what they send (after asking).
+    /// The same for Quick Share (Android phones).
     #[serde(default = "yes")]
     pub quickshare: bool,
     /// Other devices of yours may browse and copy files from this computer (read-only: Desktop, Documents, Downloads, Pictures, Music, Videos).

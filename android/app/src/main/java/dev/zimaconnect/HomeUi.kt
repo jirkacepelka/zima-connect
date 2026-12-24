@@ -385,6 +385,7 @@ fun SendPage(say: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val contacts = AppModel.contacts
     var outgoing by remember { mutableStateOf<Pair<File, String>?>(null) }
+    LaunchedEffect(Unit) { AppModel.lookNearby() }
     val pickSend = rememberLauncherForFile { uri ->
         scope.launch {
             try {

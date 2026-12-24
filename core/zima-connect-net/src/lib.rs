@@ -25,6 +25,7 @@ pub mod safefile;
 mod seal;
 mod shelf;
 mod store;
+mod visibility;
 pub mod webdav;
 
 use std::collections::HashMap;

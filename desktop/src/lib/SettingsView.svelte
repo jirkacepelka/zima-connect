@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Icon from '$lib/Icon.svelte';
+  import NearbyVisible from '$lib/NearbyVisible.svelte';
   import { prefs as shared } from '$lib/prefs.svelte';
   import { PALETTE, api, errText, type Household, type Settings } from '$lib/api';
 
@@ -128,17 +129,18 @@
       <div class="grow"><div class="name">Allow remote control</div><div class="sub">Other devices may use their touchpad, keyboard and media keys here, only where your household rules allow it.</div></div>
       <label class="switch"><input type="checkbox" role="switch" aria-label="Allow remote control" checked={prefs.allow_remote} onchange={(e) => save({ allow_remote: e.currentTarget.checked })} /><i></i></label>
     </div>
+    <div class="row"><NearbyVisible allowed={prefs.localsend || prefs.quickshare} {say} /></div>
     <div class="row">
-      <div class="grow"><div class="name">Visible to LocalSend</div><div class="sub">People nearby with the LocalSend app can send you files. You always get asked first.</div></div>
-      <label class="switch"><input type="checkbox" role="switch" aria-label="Visible to LocalSend" checked={prefs.localsend} onchange={(e) => save({ localsend: e.currentTarget.checked })} /><i></i></label>
+      <div class="grow"><div class="name">LocalSend</div><div class="sub">While visible, people nearby with the LocalSend app can offer you files.</div></div>
+      <label class="switch"><input type="checkbox" role="switch" aria-label="Use LocalSend" checked={prefs.localsend} onchange={(e) => save({ localsend: e.currentTarget.checked })} /><i></i></label>
     </div>
     <div class="row">
       <div class="grow"><div class="name">Share files with my other devices</div><div class="sub">Lets your own devices look at and copy your Desktop, Documents, Downloads, Pictures, Music and Videos. Read-only, and only where your household rules allow it.</div></div>
       <label class="switch"><input type="checkbox" role="switch" aria-label="Share files" checked={prefs.share_files} onchange={(e) => save({ share_files: e.currentTarget.checked })} /><i></i></label>
     </div>
     <div class="row">
-      <div class="grow"><div class="name">Visible to Quick Share</div><div class="sub">Android phones nearby can send you files, texts and links. You see a PIN and always get asked first.</div></div>
-      <label class="switch"><input type="checkbox" role="switch" aria-label="Visible to Quick Share" checked={prefs.quickshare} onchange={(e) => save({ quickshare: e.currentTarget.checked })} /><i></i></label>
+      <div class="grow"><div class="name">Quick Share</div><div class="sub">While visible, Android phones nearby can offer you files, texts and links. You see a PIN to compare.</div></div>
+      <label class="switch"><input type="checkbox" role="switch" aria-label="Use Quick Share" checked={prefs.quickshare} onchange={(e) => save({ quickshare: e.currentTarget.checked })} /><i></i></label>
     </div>
   {/if}
 </section>

@@ -23,6 +23,7 @@ async fn send_and_receive() {
     let a = node(&tmp, "alice").await;
     let b = node(&tmp, "bob").await;
     let peer = a.peer_at("127.0.0.1".parse().unwrap(), b.port(), true);
+    b.show_for(Duration::from_secs(60));
 
     let src = tmp.join("hello.txt");
     std::fs::create_dir_all(&tmp).unwrap();
@@ -77,6 +78,42 @@ async fn send_and_receive() {
     assert!(err.to_string().contains("declined"), "{err}");
 }
 
+/// Nobody can offer files unless the user made the device visible, and that ends by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_unless_asked_for() {
+    let tmp = std::env::temp_dir().join(format!("zc-ls-h-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp); // left over from a process with the same number
+    let a = node(&tmp, "alice").await;
+    let b = node(&tmp, "bob").await;
+    let peer = a.peer_at("127.0.0.1".parse().unwrap(), b.port(), true);
+    let src = tmp.join("x.txt");
+    std::fs::write(&src, "x").unwrap();
+
+    let mut ev = b.subscribe();
+    assert!(b.visible_for().is_none());
+    assert!(a.send(&peer, std::slice::from_ref(&src)).await.is_err());
+    assert!(ev.try_recv().is_err(), "a hidden device was asked");
+
+    b.show_for(Duration::from_millis(1500));
+    assert!(b.visible_for().is_some());
+    let bob = b.clone();
+    let says_yes = tokio::spawn(async move {
+        let Ok(LsEvent::Incoming { session, .. }) = ev.recv().await else {
+            panic!()
+        };
+        bob.decide(&session, true).unwrap();
+        ev
+    });
+    a.send(&peer, std::slice::from_ref(&src)).await.unwrap();
+    says_yes.await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert!(b.visible_for().is_none());
+    let mut ev = b.subscribe();
+    assert!(a.send(&peer, &[src]).await.is_err());
+    assert!(ev.try_recv().is_err());
+}
+
 /// Needs working multicast on this machine, so it is not part of the normal run.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
@@ -94,10 +131,11 @@ async fn discovery_by_multicast() {
     };
     let a = LocalSend::start(mk("alice")).await.unwrap();
     let b = LocalSend::start(mk("bob")).await.unwrap();
+    // Alice wants to send, Bob to receive.
+    b.show_for(Duration::from_secs(60));
+    a.look_around();
     for _ in 0..20 {
-        if a.peers().iter().any(|p| p.alias == "bob")
-            && b.peers().iter().any(|p| p.alias == "alice")
-        {
+        if a.peers().iter().any(|p| p.alias == "bob") {
             return;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;

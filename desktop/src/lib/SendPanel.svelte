@@ -59,6 +59,7 @@
 
   onMount(() => {
     onlistenDrop(addPaths);
+    api.nearbyLook().catch(() => {});
     peekClipboard();
     window.addEventListener('focus', peekClipboard);
     return () => {

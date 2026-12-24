@@ -297,6 +297,25 @@ pub async fn ls_send(fingerprint: String, paths: Vec<String>, state: State<'_, S
         Err(e) => Err(format!("{e:#}")),
     }
 }
+/// Let people nearby find this computer and offer it files: for a while, or 0 to stop.
+/// Returns the seconds left.
+#[tauri::command]
+pub fn nearby_show(seconds: u64, state: State<'_, SharedState>) -> Option<u64> {
+    state.show_nearby(std::time::Duration::from_secs(seconds));
+    state.nearby_left()
+}
+
+/// Seconds until this computer hides again, `None` when it is hidden.
+#[tauri::command]
+pub fn nearby_visible(state: State<'_, SharedState>) -> Option<u64> {
+    state.nearby_left()
+}
+
+/// The user picks who to send to: ask LocalSend devices nearby to report.
+#[tauri::command]
+pub fn nearby_look(state: State<'_, SharedState>) {
+    state.localsend.look_around();
+}
 
 /// Accept or decline files a LocalSend device wants to send here.
 #[tauri::command]
@@ -321,8 +340,12 @@ pub fn set_settings(new: Settings, app: AppHandle, state: State<'_, SharedState>
         r.map_err(|e| e.to_string())?;
     }
     settings::save(&state.data_dir, &new).map_err(|e| format!("{e:#}"))?;
-    state.localsend.set_visible(new.localsend);
-    state.quickshare.set_visible(new.quickshare);
+    if !new.localsend {
+        state.localsend.show_for(std::time::Duration::ZERO);
+    }
+    if !new.quickshare {
+        state.quickshare.show_for(std::time::Duration::ZERO);
+    }
     *state.settings.lock().unwrap() = new.clone();
     Ok(new)
 }
